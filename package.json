@@ -1,0 +1,36 @@
+{
+  "name": "es-net-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for ESP32 ES-Net device via http://es-net.local/events (primary, mDNS) with IP fallback via --ip/ES_NET_IP (SSE, binary frames; output redacted by default)",
+  "type": "module",
+  "main": "./server.mjs",
+  "bin": {
+    "es-net-mcp": "./server.mjs"
+  },
+  "files": [
+    "server.mjs",
+    "decode.mjs",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "esp32",
+    "es-net",
+    "sse",
+    "seismic",
+    "accelerometer"
+  ],
+  "scripts": {
+    "start": "node server.mjs",
+    "start:ip": "node server.mjs --ip <DEVICE_IP>",
+    "test": "node test-decode.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "UNLICENSED"
+}

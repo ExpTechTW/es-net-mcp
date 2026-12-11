@@ -1,0 +1,30 @@
+{
+  "mcpServers": {
+    "es-net": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "es-net-mcp",
+        "--ip",
+        "<DEVICE_IP>"
+      ],
+      "env": {
+        "ES_NET_IP": "<DEVICE_IP>"
+      }
+    },
+    "es-net-local": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "--prefix",
+        "<PATH_TO_ES_NET_MCP>",
+        "es-net-mcp",
+        "--ip",
+        "<DEVICE_IP>"
+      ],
+      "env": {
+        "ES_NET_IP": "<DEVICE_IP>"
+      }
+    }
+  }
+}
