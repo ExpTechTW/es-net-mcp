@@ -1,6 +1,6 @@
 {
   "name": "es-net-mcp",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "MCP server for ESP32 ES-Net device via http://es-net.local/events (primary, mDNS) with IP fallback via --ip/ES_NET_IP (SSE, binary frames; output redacted by default)",
   "type": "module",
   "main": "./server.mjs",
@@ -33,5 +33,5 @@
   "engines": {
     "node": ">=18"
   },
-  "license": "UNLICENSED"
+  "license": "AGPL-3.0-only"
 }
