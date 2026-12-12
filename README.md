@@ -60,7 +60,7 @@ ES_NET_REDACT=0 node server.mjs       # 脫敏關
 | event | 首 byte | 內容 |
 |---|---|---|
 | `info` | `0x32` `'2'` | 裝置資訊：model / fw / chip / MAC / hostname / partitions / RAM / NVS / flash |
-| `status` | `0x31` `'1'` | 狀態：uptime / heap / CPU / WiFi / servers / sensor / time / power / FreeRTOS tasks |
+| `status` | `0x31` `'1'` | 狀態：uptime / heap / CPU / WiFi / servers / sensor / time / power / FreeRTOS tasks；v2 加 heapDetail + net，v3 再加 gravity 向量與 leveled 旗標 |
 | (預設 `message`, 帶 `id:`) | `0x30` `'0'` | 加速度資料：Exp-Golomb bitstream，x/y/z 三軸，值 = int / 100，尾端可選 `intensity` (i8/10) 與 `a`/PGA (u24/1000) |
 
 每幀：`data:` 為 base64，解開後尾 2 bytes 是 CRC-16 (poly 0x1021，init 0xFFFF)。Payload 用 LEB128 varint / zigzag `svar` / 長度前綴字串。解碼器見 [`decode.mjs`](./decode.mjs)（含 `redact()`）。
@@ -75,6 +75,7 @@ ES_NET_REDACT=0 node server.mjs       # 脫敏關
 | `get_sample_window` | 近 `windowMs` 聚合：幀數、樣本數、max intensity/a/vector；可選 `includeSeries` 拉序列 |
 | `stream_samples` | 即時等下 N 幀（地震當下抓波形用） |
 | `get_connection_status` | SSE 連線狀態、錯誤、幀計數（URL/bootId 預設遮罩） |
+| `get_dashboard` | **官網儀表板全部指標一次帶走**：頂部狀態、六個指標磚、波形 RMS/峰值、震度歷史、網路（auth/PHY/TX power/斷線原因）、系統（heap 細項/任務）、感測器與時間（傾斜/時鐘漂移/延遲）、電源與串流計數 |
 
 ## 接入 MCP client
 
@@ -98,5 +99,6 @@ npx（已發佈）或在地 `--prefix`，見 [`mcp-config.json`](./mcp-config.js
 
 - [`server.mjs`](./server.mjs) — MCP JSON-RPC over stdio + SSE 客戶端（mDNS 主要 / IP 備援、預設脫敏、`bin` 進入點、history ring buffer 2000 幀）
 - [`package.json`](./package.json) — `bin` + `files` 白名單，`npx -y es-net-mcp` 與安裝指令皆由此設定
-- [`decode.mjs`](./decode.mjs) — info/status/data 二進位封包解碼器（含 CRC、Exp-Golomb、`redact()`）
-- [`test-decode.mjs`](./test-decode.mjs) — 離線合成樣本驗證解碼器 + 脫敏（樣本為合成資料，非實機擷取）
+- [`decode.mjs`](./decode.mjs) — info/status/data 二進位封包解碼器（含 CRC、Exp-Golomb、`redact()`；status v1/v2/v3）
+- [`dashboard.mjs`](./dashboard.mjs) — 官網儀表板指標：RSSI 等級、傾斜角、auth/PHY/斷線原因標籤、RMS/峰值、震度歷史、串流統計
+- [`test-decode.mjs`](./test-decode.mjs) — 離線合成樣本驗證解碼器（含 v3）+ 儀表板指標 + 脫敏（樣本為合成資料，非實機擷取）

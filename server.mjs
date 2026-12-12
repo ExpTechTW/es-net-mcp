@@ -15,6 +15,7 @@
 //   ES_NET_REDACT  1/true (default) = mask MAC/SSID/IP/hostname/chipId/bootId/sha in tool output; 0/off = raw
 // Zero dependencies: Node >=18 built-ins only (fetch + ReadableStream).
 import { decodeFrame, intensityBucket, redact, maskId, maskIp } from "./decode.mjs";
+import { buildDashboard, waveStats as waveStatsLocal, intensityHistory as intensityHistoryLocal, authLabel, phyLabel, reasonLabel, rssiLevel, taskStateLabel, transportLabel } from "./dashboard.mjs";
 
 const PRIMARY_URL = "http://es-net.local/events";
 const DEFAULT_FALLBACK_IP = process.env.ES_NET_FALLBACK_IP || null; // set via --ip / ES_NET_IP; no hardcoded LAN IP (redacted project)
@@ -104,6 +105,7 @@ const state = {
   urlIndex: 0,
   activeUrl: null,
   urls: DEVICE_URLS,
+  stream: { reconnects: 0, bytesTotal: 0, bytesPerSec: null, connectedAt: null },
 };
 const HISTORY_CAP = 2000;
 
@@ -149,6 +151,9 @@ async function connectLoop() {
       state.connected = true;
       state.activeUrl = url;
       state.lastError = null;
+      state.stream.connectedAt = Date.now();
+      state.stream.bytesTotal = 0;
+      if (state.counts.info + state.counts.status + state.counts.data > 0) state.stream.reconnects++;
       if (state.urlIndex % DEVICE_URLS.length !== 0) {
         process.stderr.write(`[es-net-mcp] connected via fallback ${displayUrl(url)} (primary ${displayUrl(DEVICE_URLS[0])} unavailable)\n`);
       } else {
@@ -165,6 +170,11 @@ async function connectLoop() {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (value) {
+          state.stream.bytesTotal += value.length;
+          const elapsedS = (Date.now() - (state.stream.connectedAt || Date.now())) / 1000;
+          state.stream.bytesPerSec = elapsedS > 1 ? Math.round(state.stream.bytesTotal / elapsedS) : null;
+        }
         buf += dec.decode(value, { stream: true });
         let idx;
         while ((idx = buf.indexOf("\n")) >= 0) {
@@ -237,8 +247,7 @@ function statsSince(msAgo) {
   return { windowMs: msAgo, frames, samples, maxIntensity, maxIntensityBucket: intensityBucket(maxIntensity), maxA, maxVecMagnitude: maxVec };
 }
 
-function waitFor(pred, timeoutMs) {
-  return new Promise((resolve) => {
+function waitFor(pred, timeoutMs) {  return new Promise((resolve) => {
     const t0 = Date.now();
     const iv = setInterval(() => {
       if (pred()) { clearInterval(iv); resolve(true); }
@@ -291,6 +300,19 @@ const TOOLS = [
     name: "get_connection_status",
     description: "Report SSE connection state (URLs/IP/bootId masked when redaction is on), last error, frame counters, cache timestamps and history size.",
     inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "get_dashboard",
+    description: "All indicators shown on the device web dashboard (http://<DEVICE>/), in one call: header/tiles (intensity, PGA, RSSI quality, heap, CPU, uptime), live waveform axis RMS/peak, intensity history, network (auth/PHY/TX power/disconnect reason), system (heap detail, tasks), sensor & time (tilt, clock drift, latency), power and stream counters. Values are redacted by default.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        waitMs: { type: "number", description: "Wait up to this long for a fresh status frame, default 0" },
+        historyMs: { type: "number", description: "Intensity history window, default 600000 (10 min), max 1800000" },
+        waveSeconds: { type: "number", description: "Waveform window for RMS/peak, 30/60/120, default 30" },
+        includeHistory: { type: "boolean", description: "Include intensity history points, default true" },
+      },
+    },
   },
 ];
 
@@ -381,6 +403,33 @@ async function callTool(name, args) {
         hasStatus: !!state.status,
         hasData: !!state.latestData,
       };
+    }
+    case "get_dashboard": {
+      const waitMs = Math.min(Math.max(Number(args.waitMs ?? 0) || 0, 0), 30000);
+      const since = Date.now();
+      if (waitMs > 0) await waitFor(() => state.statusAt && state.statusAt >= since, waitMs);
+      // make sure there is at least one data frame to compute waveforms/peaks from
+      if (!state.latestData) await waitFor(() => !!state.latestData, Math.max(waitMs, 3000));
+      const historyMs = Math.min(Math.max(Number(args.historyMs ?? 600000) || 600000, 10000), 1800000);
+      const waveSeconds = [30, 60, 120].includes(Number(args.waveSeconds)) ? Number(args.waveSeconds) : 30;
+      const includeHistory = args.includeHistory === undefined ? true : !!args.includeHistory;
+      const dash = buildDashboard({
+        info: state.info,
+        status: state.status,
+        statusAt: state.statusAt,
+        frames: state.history,
+        latestData: state.latestData,
+        latestDataAt: state.latestDataAt,
+        counts: state.counts,
+        stream: state.stream,
+      });
+      // widen/narrow the waveform + history windows per request
+      dash.waveform = { windowMs: waveSeconds * 1000, ...waveStatsLocal(state.history, waveSeconds * 1000) };
+      dash.intensityHistory = includeHistory ? intensityHistoryLocal(state.history, historyMs) : [];
+      const out = maybeRedact(dash);
+      out.connected = state.connected;
+      out.lastError = state.lastError;
+      return out;
     }
     default:
       throw new Error(`unknown tool ${name}`);

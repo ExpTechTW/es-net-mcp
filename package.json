@@ -1,6 +1,6 @@
 {
   "name": "es-net-mcp",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "MCP server for ESP32 ES-Net device via http://es-net.local/events (primary, mDNS) with IP fallback via --ip/ES_NET_IP (SSE, binary frames; output redacted by default)",
   "type": "module",
   "main": "./server.mjs",
@@ -10,6 +10,7 @@
   "files": [
     "server.mjs",
     "decode.mjs",
+    "dashboard.mjs",
     "README.md"
   ],
   "publishConfig": {

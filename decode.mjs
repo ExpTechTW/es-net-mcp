@@ -124,7 +124,7 @@ export function decodeStatus(bytes) {
   if (!checkCrc(bytes)) throw new Error("CRC mismatch (status)");
   const r = new Reader(bytes, 1);
   const ver = r.u8();
-  if (ver !== 1 && ver !== 2) throw new Error(`STATUS bad version ${ver}`);
+  if (ver !== 1 && ver !== 2 && ver !== 3) throw new Error(`STATUS bad version ${ver}`);
   const uptimeS = r.varint();
   const unixMs = r.u48();
   const heap = { free: r.varint(), min: r.varint(), largest: r.varint(), total: r.varint() };
@@ -155,6 +155,13 @@ export function decodeStatus(bytes) {
     const ip4 = () => Array.from(r.raw(4)).join(".");
     net = { gateway: ip4(), netmask: ip4(), dns: ip4(), auth: r.u8(), phy: r.u8(), txPowerDbm: r.i8() / 4, disconnects: r.varint(), lastReason: r.u8() };
   }
+  // v3: gravity vector (svar/1e4 per axis when bit0 set) + leveled flag bit1.
+  let level = null;
+  if (ver >= 3) {
+    const p = r.u8();
+    const gravity = p & 1 ? [r.svar() / 1e4, r.svar() / 1e4, r.svar() / 1e4] : null;
+    level = { gravity, leveled: !!(p & 2) };
+  }
   const tasks = [];
   for (let n = r.u8(); n > 0; n--) {
     const name = r.str();
@@ -170,7 +177,7 @@ export function decodeStatus(bytes) {
     uptimeS, unixMs,
     unixIso: new Date(unixMs).toISOString(),
     heap, cpu, wifi, servers, wsDropped, sseClients, usbV3, sensor, time, power,
-    heapDetail, net, tasks,
+    heapDetail, net, level, tasks,
   };
 }
 
