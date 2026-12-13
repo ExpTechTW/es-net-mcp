@@ -2,6 +2,7 @@
 import { intensityBucket } from './decode.mjs';
 
 const DAY = 86400000;
+const MAX_EVENT_MS = 600000;
 const iso = ms => ms == null ? null : new Date(ms).toISOString();
 const integer = (minimum, maximum, value, description) => ({ type: 'integer', minimum, maximum, default: value, description });
 const time = description => ({ type: ['string', 'integer'], description });
@@ -20,8 +21,9 @@ const trigger = {
   minFrames: integer(1, 10000, 1, 'Minimum triggered frames per event.'),
   limit: integer(1, 500, 20, 'Number of strongest events to return.'),
 };
-function tool(name, description, properties) {
-  return { name, description: `${description} Requires local SQLite history.`, inputSchema: { type: 'object', properties, additionalProperties: false } };
+function tool(name, description, properties, required) {
+  return { name, description: `${description} Requires local SQLite history.`,
+    inputSchema: { type: 'object', properties, ...(required ? { required } : {}), additionalProperties: false } };
 }
 export const ANALYSIS_TOOLS = [
   tool('get_history_stats', 'Frame/sample counts, PGA statistics and percentiles, peak time, intensity distribution and coverage.', {
@@ -53,6 +55,19 @@ export const ANALYSIS_TOOLS = [
     highFreq: { type: 'number', minimum: 0, default: 10, description: 'Exclusive upper band edge in Hz.' },
     axis: { type: 'string', enum: ['vector', 'x', 'y', 'z'], default: 'vector', description: 'vector sums the three axis spectra.' },
   }),
+  tool('get_event_detail', 'Deep-dive one candidate event window: per-axis waveform extremes and RMS, frame continuity and the dominant frequencies.', {
+    ...range, ...cadence,
+    windowMs: { type: 'integer', minimum: 1000, maximum: 600000, description: 'Waveform length from from. Defaults to ten minutes, the longest span analysed in one call.' },
+    axis: { type: 'string', enum: ['vector', 'x', 'y', 'z'], default: 'vector', description: 'vector sums the three axis spectra.' },
+    bins: integer(8, 2048, 128, 'Number of output frequency bins after rebinning.'),
+  }),
+  tool('get_event_comparison', 'Compare two windows side by side: PGA, per-axis RMS and the share of spectral energy in fixed frequency bands.', {
+    ...range, ...cadence,
+    compareFrom: time('Inclusive receive time of the second window. Required.'),
+    compareTo: time('Exclusive receive time of the second window. Defaults to compareFrom plus the first window length.'),
+    windowMs: { type: 'integer', minimum: 1000, maximum: 600000, description: 'Waveform length per window. Defaults to ten minutes, the longest span analysed in one call.' },
+    axis: { type: 'string', enum: ['vector', 'x', 'y', 'z'], default: 'vector', description: 'vector sums the three axis spectra.' },
+  }, ['compareFrom']),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -99,6 +114,18 @@ export function analysisOptions(name, args, now = Date.now()) {
     o.from = o.from === undefined ? o.to - DAY : timestamp(o.from);
     if (o.from >= o.to || !Number.isFinite(new Date(o.from).getTime())) throw new Error('from must precede to');
   }
+  if (name === 'get_event_detail' || name === 'get_event_comparison') {
+    // An event is seconds to minutes long, so never analyse more than
+    // MAX_EVENT_MS of waveform even when the caller passes a whole day range.
+    o.requestedWindowMs = o.windowMs ?? MAX_EVENT_MS;
+    o.windowMs = Math.min(o.requestedWindowMs, MAX_EVENT_MS);
+  }
+  if (name === 'get_event_comparison') {
+    if (o.compareFrom === undefined) throw new Error('compareFrom is required');
+    o.compareFrom = timestamp(o.compareFrom);
+    o.compareTo = o.compareTo === undefined ? o.compareFrom + o.windowMs : timestamp(o.compareTo);
+    if (o.compareFrom >= o.compareTo) throw new Error('compareFrom must precede compareTo');
+  }
   return o;
 }
 
@@ -122,12 +149,21 @@ function trend(db, o) {
 
 function statusHistory(db, o) {
   const dir = o.order === 'asc' ? 'ASC' : 'DESC';
+  // heap_* v3 columns and the level columns are NULL for rows written before a
+  // v3 status frame (and for v1/v2 devices), so a flat SELECT is safe.
   const rows = db.prepare(`SELECT ts, uptime_s AS uptimeS, heap_free AS heapFree, heap_min AS heapMin,
-    heap_total AS heapTotal, rssi, cpu0, cpu1, vin, iin, tasks FROM status_log WHERE ts >= ? AND ts < ?
+    heap_total AS heapTotal, rssi, cpu0, cpu1, vin, iin, tasks,
+    heap_alloc AS heapAllocated, heap_blocks_alloc AS heapBlocksAlloc, heap_blocks_free AS heapBlocksFree,
+    gx, gy, gz, leveled FROM status_log WHERE ts >= ? AND ts < ?
     ORDER BY ts ${dir} LIMIT ? OFFSET ?`).all(o.from, o.to, o.limit + 1, o.offset);
   const hasMore = rows.length > o.limit;
   if (hasMore) rows.pop();
-  return { count: rows.length, offset: o.offset, hasMore, rows: rows.map(r => ({ ...r, tsIso: iso(r.ts) })) };
+  const out = rows.map(r => {
+    const { gx, gy, gz, leveled, ...rest } = r;
+    const gravity = gx == null && gy == null && gz == null ? null : [gx, gy, gz];
+    return { ...rest, tsIso: iso(r.ts), gravity, leveled: leveled == null ? null : !!leveled };
+  });
+  return { count: out.length, offset: o.offset, hasMore, rows: out };
 }
 
 // Nearest-rank percentiles. SQLite sorts only numeric projections, never waveforms.
@@ -438,6 +474,85 @@ function bandEnergy(db, o) {
     share: total ? +(band / total).toFixed(4) : 0, peakFrequencyHz: +peakFreq.toFixed(3) };
 }
 
+// Fixed analysis bands, in Hz, used by the event tools so two windows stay
+// comparable regardless of the requested spectrum resolution.
+const BANDS = [[0.1, 1], [1, 5], [5, 10], [10, 25]];
+
+function axisStats(signal) {
+  let min = Infinity, max = -Infinity, sum = 0, squares = 0;
+  for (const v of signal) {
+    if (v < min) min = v;
+    if (v > max) max = v;
+    sum += v;
+    squares += v * v;
+  }
+  const n = signal.length;
+  const round = v => +v.toPrecision(6);
+  return { min: round(min), max: round(max), peakToPeak: round(max - min),
+    mean: round(sum / n), rms: round(Math.sqrt(squares / n)) };
+}
+
+function bandShares(full) {
+  let total = 0;
+  const energies = BANDS.map(() => 0);
+  for (let k = 0; k < full.psd.length; k++) {
+    const f = k * full.df, e = full.psd[k] * full.df;
+    total += e;
+    for (let i = 0; i < BANDS.length; i++) if (f >= BANDS[i][0] && f < BANDS[i][1]) energies[i] += e;
+  }
+  const bands = {};
+  BANDS.forEach(([lo, hi], i) => { bands[`${lo}-${hi}Hz`] = total ? +(energies[i] / total).toFixed(4) : 0; });
+  return { bands, totalEnergy: +total.toPrecision(6) };
+}
+
+// Frame-level summary of one window, independent of how much waveform is stored.
+function windowFrames(db, o) {
+  const r = db.prepare(`SELECT COUNT(*) AS frames, COALESCE(SUM(n),0) AS samples,
+    MAX(pga) AS maxPga, AVG(pga) AS avgPga, MAX(intensity) AS maxIntensity,
+    MIN(recv_at) AS firstAt, MAX(recv_at) AS lastAt
+    FROM frames WHERE ${windowSql} AND ${valid}`).get(o.from, o.to);
+  return { ...r,
+    firstAt: iso(r.firstAt), lastAt: iso(r.lastAt),
+    durationMs: r.firstAt == null ? 0 : r.lastAt - r.firstAt + o.frameMs };
+}
+
+// Stats plus spectrum for one window; the comparison tool calls it twice.
+function windowWaveform(db, o) {
+  const { empty, full, wave } = spectrumOf(db, o);
+  const { frequencies: _, psd: __, ...base } = empty;
+  if (!full) return { ...base, axes: null, bands: null, peakFrequencyHz: null };
+  let peakFreq = 0, peakPsd = -1;
+  for (let k = 0; k < full.psd.length; k++) if (full.psd[k] > peakPsd) { peakPsd = full.psd[k]; peakFreq = k * full.df; }
+  return { ...base, axes: { x: axisStats(wave.x), y: axisStats(wave.y), z: axisStats(wave.z) },
+    ...bandShares(full), peakFrequencyHz: +peakFreq.toFixed(3) };
+}
+
+function eventDetail(db, o) {
+  const end = Math.min(o.from + o.windowMs, o.to);
+  const w = { ...o, to: end };
+  return { from: iso(w.from), to: iso(end), requestedWindowMs: o.requestedWindowMs,
+    windowMs: end - w.from, truncatedByCap: end - w.from < o.requestedWindowMs,
+    frames: windowFrames(db, w), waveform: windowWaveform(db, w) };
+}
+
+function eventComparison(db, o) {
+  const first = { ...o, to: Math.min(o.from + o.windowMs, o.to) };
+  const second = { ...o, from: o.compareFrom, to: Math.min(o.compareTo, o.compareFrom + o.windowMs) };
+  const a = { from: iso(first.from), to: iso(first.to), windowMs: first.to - first.from,
+    truncatedByCap: first.to - first.from < o.requestedWindowMs,
+    frames: windowFrames(db, first), waveform: windowWaveform(db, first) };
+  const b = { from: iso(second.from), to: iso(second.to), windowMs: second.to - second.from,
+    truncatedByCap: second.to - second.from < o.requestedWindowMs,
+    frames: windowFrames(db, second), waveform: windowWaveform(db, second) };
+  const ratio = (x, y) => x != null && y ? +(x / y).toFixed(4) : null;
+  return { first: a, second: b, delta: {
+    maxPgaRatio: ratio(b.frames.maxPga, a.frames.maxPga),
+    rmsRatioX: ratio(b.waveform.axes?.x.rms, a.waveform.axes?.x.rms),
+    peakFrequencyDeltaHz: b.waveform.peakFrequencyHz == null || a.waveform.peakFrequencyHz == null
+      ? null : +(b.waveform.peakFrequencyHz - a.waveform.peakFrequencyHz).toFixed(3),
+  } };
+}
+
 export function analyze(db, name, o) {
   const bounds = { from: iso(o.from), to: iso(o.to) };
   switch (name) {
@@ -450,6 +565,8 @@ export function analyze(db, name, o) {
     case 'get_health_report': return { ...bounds, ...health(db, o, scan(db, o, false).quality) };
     case 'get_spectrum': return { ...bounds, ...spectrum(db, o) };
     case 'get_band_energy': return { ...bounds, ...bandEnergy(db, o) };
+    case 'get_event_detail': return { ...bounds, ...eventDetail(db, o) };
+    case 'get_event_comparison': return { ...bounds, ...eventComparison(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

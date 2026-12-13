@@ -129,8 +129,8 @@ node server.mjs
 | `stream_samples` | 即時等下 N 幀（地震當下抓波形用）；`includeWaveform` 一併回傳 x/y/z，環滿時仍照樣收到新幀 |
 | `get_spectrum` | 計算指定時間範圍內波形的單邊功率譜密度 (PSD)，可用於比較不同時段的頻率成分 |
 | `get_band_energy` | 計算特定頻率範圍內的總能量，可用於區分交通/機器噪音與寬頻震動 |
-| `get_history_stats` | 有效幀數、樣本數、PGA 最小／平均／最大值、PGA 分位數 (P50/P95/P99)、峰值時間、震度分布、達 `threshold` 的幀數與估計覆蓋率 |
-| `get_history_trend` | 從 `from` 起按 `interval` 分組，支援 `minute`、`hour`（預設）、`day`。僅列有有效資料的時段，查詢範圍最多 2,000 個區間 |
+| `get_event_detail` | 單一事件視窗的深入分析：逐軸波形極值與 RMS、幀數與時長、主頻，以及固定頻段的能量占比 |
+| `get_event_comparison` | 兩個視窗並排比較：PGA 比值、逐軸 RMS 比值、主頻差與各頻段能量占比 |
 | `get_connection_status` | SSE 連線狀態、錯誤、幀計數（URL/bootId 預設遮罩） |
 | `get_dashboard` | **官網儀表板全部指標一次帶走**：頂部狀態、六個指標磚、波形 RMS/峰值、震度歷史（環不足時自動從 SQLite 補回，`historyCoverage` 標示來源與覆蓋率）、網路（auth/PHY/TX power/斷線原因）、系統（heap 細項/任務）、感測器與時間（傾斜/時鐘漂移/延遲）、電源與串流計數 |
 | `query_history` | 查本地 SQLite 歷史（重啟不消失）：時間區間內的每幀 intensity/PGA/RMS/峰值，可選帶原始 x/y/z 波形 |
@@ -139,7 +139,7 @@ node server.mjs
 | `get_identity` | 讀 opt-in 的身分紀錄（SSID/BSSID/IP/gateway/DNS/hostname/chipId…）；未開啟時回報如何啟用 |
 | `get_history_stats` | 有效幀數、樣本數、PGA 最小／平均／最大值、P50／P95／P99、峰值時間、震度分布、達 `threshold` 的幀數與估計覆蓋率 |
 | `get_history_trend` | 從 `from` 起按 `interval` 分組，支援 `minute`、`hour`（預設）、`day`。僅列有有效資料的時段，查詢範圍最多 2,000 個區間 |
-| `query_status_history` | 查詢每分鐘的運行秒數、記憶體、RSSI、雙核 CPU、電壓、電流與任務數。`order` 預設 `desc`，可改 `asc`。`limit` 預設 100，最多 2,000，搭配 `offset`、`hasMore` 分頁 |
+| `query_status_history` | 查詢每分鐘的運行秒數、記憶體、RSSI、雙核 CPU、電壓、電流與任務數；status v3 另含 heap 細項（`heapAllocated`／`heapBlocksAlloc`／`heapBlocksFree`）與重力向量（`gravity`、`leveled`），未收到 v3 時為 `null`。`order` 預設 `desc`，可改 `asc`。`limit` 預設 100，最多 2,000，搭配 `offset`、`hasMore` 分頁 |
 | `check_data_quality` | 檢查序號缺漏、重複、時間倒退、接收間隔、離線、空幀和錯誤幀，估算覆蓋率、取樣率、收訊時間差與抖動 |
 | `get_health_report` | 結合狀態歷史與資料品質，回傳 `level`、`warnings` 及判定依據 |
 | `get_noise_baseline` | 估計背景 PGA 與三軸合成 RMS 的分布，可用 `maxPga` 排除大幅振動 |
@@ -148,7 +148,7 @@ node server.mjs
 
 ### 歷史分析範例
 
-以上 8 個分析工具均可用 `{}` 呼叫。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。直接讀取既有資料表，不需要升級資料庫。檔案型資料庫會由背景執行緒依序處理分析請求，單份報告使用同一份 SQLite 快照，只查幀摘要及數值狀態，不讀波形或身分紀錄。
+以上 12 個工具均可用 `{}` 呼叫（`get_event_comparison` 另需 `compareFrom`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 的欄位（`ALTER TABLE ADD COLUMN`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒依序處理分析請求，單份報告使用同一份 SQLite 快照；頻譜與事件工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 | 想查的內容 | 工具 | 參數範例 |
 |---|---|---|
@@ -161,6 +161,8 @@ node server.mjs
 | 至少兩幀達門檻的前五大事件 | `detect_events` | `{"threshold":8,"minFrames":2,"limit":5}` |
 | 相對於近期背景突然增強的振動 | `detect_events` | `{"method":"sta_lta","staFrames":2,"ltaFrames":60,"ratio":3}` |
 | 指定台灣日期的日報 | `get_daily_report` | `{"date":"2026-01-01","utcOffsetMinutes":480}` |
+| 某次振動的波形與主頻 | `get_event_detail` | `{"from":"2026-01-01T03:12:00+08:00","to":"2026-01-01T03:15:00+08:00","windowMs":60000}` |
+| 事件前後的能量與頻率差異 | `get_event_comparison` | `{"from":"2026-01-01T03:12:00+08:00","compareFrom":"2026-01-01T04:12:00+08:00","windowMs":60000}` |
 
 **時間與估計值**
 
@@ -173,6 +175,8 @@ node server.mjs
 **事件判讀**
 
 預設 `method: "pga"` 以 PGA ≥ `threshold`（預設 8）觸發。`method: "sta_lta"` 比較短窗與長窗的平均三軸振動能量，長窗包含短窗，需累積完整長窗才開始判定。預設短窗 2 幀、長窗 60 幀、比值門檻 3。裝置時間中斷、序號不連續或感測器異常會重設視窗。日報中 `summary.triggeredFrames` 始終使用固定 PGA 門檻。
+
+`get_event_detail` 與 `get_event_comparison` 一次最多分析 10 分鐘波形，期間以 `from` 起算，`truncatedByCap` 標示實際分析的長度是否小於請求值。兩者共用固定頻段 `0.1–1`、`1–5`、`5–10`、`10–25` Hz，讓不同視窗的能量占比可直接相比；主頻位於邊界時，Hann 窗的洩漏會把峰值分到相鄰兩段。取樣率由樣本數除以時間跨度推得，掉幀嚴重時頻率軸會偏移。
 
 觸發幀中間的安靜時間不超過 `mergeGapMs`（預設 2,000）時可合併。`minFrames` 預設 1。事件結束時間估為最後觸發幀的接收時間加 `frameMs`，不超出查詢範圍。`count` 是符合條件的總數，`events` 只列最強的 `limit` 筆（預設 20，最多 500）。事件按查詢即時計算，不另存或主動通知。**單站振動可能來自碰撞或施工，無法單憑觸發結果確認地震。**
 
@@ -197,9 +201,11 @@ ES_NET_DB=off ES_NET_DB_RETENTION_DAYS=0 node server.mjs
 
 資料表：`frames`（每幀一列，含 `wav` BLOB）、`status_log`（每分鐘一列 heap/CPU/WiFi/電源）、`meta`。採 WAL 模式，寫入以每 64 幀或 500 ms 批次交易。
 
+`status_log` 另存 status v3 的 `heapDetail`（`heap_alloc`／`heap_blocks_alloc`／`heap_blocks_free`）與 `level`（`gx`／`gy`／`gz` 重力向量、`leveled` 水平旗標）。v1／v2 裝置或尚未收到 v3 狀態時這些欄位為 `NULL`，不會補 0。舊資料庫在開啟時會自動補上這些欄位（`ALTER TABLE ADD COLUMN`，只增不減），既有列不受影響。
+
 ### 身分欄位：預設不存，要存請自己開
 
-`status_log` 刻意只留數值（heap/RSSI/CPU/電源/任務數）。SSID、BSSID、IP、gateway、netmask、DNS、auth、PHY、TX power、斷線原因、hostname、chipId、model、fw 這些**識別資訊預設完全不落地**，即使 `--no-redact` 也一樣。
+`status_log` 刻意只留數值（heap/RSSI/CPU/電源/任務數、以及上面的 v3 數值與重力向量）。SSID、BSSID、IP、gateway、netmask、DNS、auth、PHY、TX power、斷線原因、hostname、chipId、model、fw 這些**識別資訊預設完全不落地**，即使 `--no-redact` 也一樣。
 
 要留存才加 `--db-identity`（或 `ES_NET_DB_IDENTITY=1`），此時每分鐘寫一列到 `net_log` 表：
 

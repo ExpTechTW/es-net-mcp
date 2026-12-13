@@ -7,7 +7,8 @@ import { openStoreSafe, SQLITE_AVAILABLE } from './db.mjs';
 import { ANALYSIS_TOOLS, analysisOptions } from './analysis.mjs';
 
 const names = ['get_history_stats', 'get_history_trend', 'query_status_history', 'check_data_quality',
-  'get_health_report', 'get_noise_baseline', 'detect_events', 'get_spectrum', 'get_band_energy', 'get_daily_report'];
+  'get_health_report', 'get_noise_baseline', 'detect_events', 'get_spectrum', 'get_band_energy',
+  'get_event_detail', 'get_event_comparison', 'get_daily_report'];
 const date = '2025-01-01';
 const start = Date.parse(`${date}T00:00:00+08:00`);
 const range = { from: start, to: start + 120000 };
@@ -23,7 +24,9 @@ async function exerciseServer(file) {
     argv: file ? ['--db', file, '--db-retention-days', '0'] : ['--no-db'],
   });
   let buffer = '';
-  const calls = names.map(name => ({ method: 'tools/call', params: { name, arguments: name === 'get_daily_report' ? { date } : range } }));
+  const argsFor = name => name === 'get_daily_report' ? { date }
+    : name === 'get_event_comparison' ? { ...range, compareFrom: start + 60000 } : range;
+  const calls = names.map(name => ({ method: 'tools/call', params: { name, arguments: argsFor(name) } }));
   const requests = [{ method: 'tools/list' }, ...calls];
   if (file) requests.push({ method: 'tools/call', params: { name: 'detect_events', arguments: { threshold: -1 } } });
   const replies = new Map();
@@ -47,7 +50,7 @@ async function exerciseServer(file) {
       server.stdin.write(requests.map((r, id) => JSON.stringify({ jsonrpc: '2.0', id, ...r })).join('\n') + '\n');
     });
     const tools = replies.get(0).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 21);
+    assert.equal(new Set(tools).size, 23);
     for (const [i, name] of names.entries()) {
       assert.ok(tools.includes(name));
       const result = replies.get(i + 1);
@@ -60,8 +63,8 @@ async function exerciseServer(file) {
     }
     if (file) {
       assert.equal(replies.get(3).structuredContent.count, 2); // query_status_history, [start, start + 120s)
-      assert.equal(replies.get(10).structuredContent.detection.count, 3); // get_daily_report, full local day
-      assert.equal(replies.get(11).isError, true);
+      assert.equal(replies.get(12).structuredContent.detection.count, 3); // get_daily_report, full local day
+      assert.equal(replies.get(13).isError, true);
     }
   } finally { clearTimeout(timer); await server.terminate(); }
 }
@@ -196,6 +199,64 @@ function testSpectrum() {
   } finally { store.close(); }
 }
 
+function testEventTools() {
+  // Twenty seconds of quiet, then twenty seconds of a 5 Hz shake on x only, so
+  // the two windows differ in amplitude but not in frequency content.
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  try {
+    const hz = 5, sampleHz = 50;
+    for (let i = 0; i < 80; i++) {
+      const amplitude = i < 40 ? 0.2 : 4;
+      const x = [], y = [], z = [];
+      for (let k = 0; k < 25; k++) {
+        const t = (i * 25 + k) / sampleHz;
+        x.push(amplitude * Math.sin(2 * Math.PI * hz * t));
+        y.push(0);
+        z.push(0);
+      }
+      store.insertFrame({ receivedAt: start + i * 500, ts: start + i * 500 - 10, frameId: i,
+        n: 25, x, y, z, sensorOnline: true, intensity: i < 40 ? 0 : 3 });
+    }
+    const shake = store.runAnalysis('get_event_detail', { from: start + 20000, to: start + 40000, windowMs: 20000 });
+    assert.equal(shake.windowMs, 20000);
+    assert.equal(shake.truncatedByCap, false);
+    assert.equal(shake.frames.frames, 40);
+    assert.equal(shake.frames.samples, 1000);
+    assert.equal(shake.waveform.sampleRateHz, 50);
+    assert.ok(shake.waveform.axes.x.rms > 2, `rms ${shake.waveform.axes.x.rms}`);
+    assert.ok(shake.waveform.axes.x.peakToPeak > 7, `pk ${shake.waveform.axes.x.peakToPeak}`);
+    assert.equal(shake.waveform.axes.y.rms, 0);
+    assert.ok(Math.abs(shake.waveform.peakFrequencyHz - hz) < 0.1, `peak ${shake.waveform.peakFrequencyHz}`);
+    const shares = Object.values(shake.waveform.bands);
+    assert.ok(Math.abs(shares.reduce((a, b) => a + b, 0) - 1) < 0.02, `shares ${shares}`);
+    // 5 Hz sits on the 1-5/5-10 boundary, so the Hann leakage splits the peak
+    // between both bands; only the combined share and the low band are stable.
+    assert.ok(shake.waveform.bands['1-5Hz'] + shake.waveform.bands['5-10Hz'] > 0.99, `bands ${JSON.stringify(shake.waveform.bands)}`);
+    assert.ok(shake.waveform.bands['0.1-1Hz'] < 0.01, `bands ${JSON.stringify(shake.waveform.bands)}`);
+
+    const compare = store.runAnalysis('get_event_comparison',
+      { from: start, to: start + 20000, compareFrom: start + 20000, windowMs: 20000 });
+    assert.equal(compare.first.frames.frames, 40);
+    assert.equal(compare.second.frames.frames, 40);
+    assert.ok(compare.delta.maxPgaRatio > 10, `pga ratio ${compare.delta.maxPgaRatio}`);
+    assert.ok(compare.delta.rmsRatioX > 10, `rms ratio ${compare.delta.rmsRatioX}`);
+    assert.ok(Math.abs(compare.delta.peakFrequencyDeltaHz) < 0.1);
+    assert.ok(compare.second.waveform.axes.x.rms > compare.first.waveform.axes.x.rms);
+
+    // A window without waveform rows still reports its frame counts.
+    const empty = store.runAnalysis('get_event_detail', { from: start + 3600000, to: start + 7200000 });
+    assert.equal(empty.frames.frames, 0);
+    assert.equal(empty.waveform.axes, null);
+    assert.equal(empty.waveform.bands, null);
+    // An explicit to shortens the analysed span below windowMs.
+    const clipped = store.runAnalysis('get_event_detail', { from: start, to: start + 5000, windowMs: 20000 });
+    assert.equal(clipped.windowMs, 5000);
+    assert.equal(clipped.truncatedByCap, true);
+    assert.throws(() => store.runAnalysis('get_event_comparison',
+      { ...range, compareFrom: start + 10000, compareTo: start + 5000 }), /precede/);
+  } finally { store.close(); }
+}
+
 if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
   await import('./server.mjs');
@@ -208,6 +269,10 @@ if (!isMainThread) {
   assert.throws(() => analysisOptions('query_status_history', { limit: 0 }), /Invalid/);
   assert.throws(() => analysisOptions('get_spectrum', { windowMs: 10 }), /Invalid/);
   assert.equal(analysisOptions('get_spectrum', {}).bins, 128);
+  assert.equal(analysisOptions('get_event_detail', {}).windowMs, 600000);
+  assert.throws(() => analysisOptions('get_event_comparison', {}), /compareFrom is required/);
+  assert.equal(analysisOptions('get_event_comparison', { compareFrom: start }).compareTo, start + 600000);
+  assert.deepEqual(ANALYSIS_TOOLS.find(t => t.name === 'get_event_comparison').inputSchema.required, ['compareFrom']);
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
@@ -218,6 +283,7 @@ if (!isMainThread) {
       await exerciseServer(file);
       testLargeRange();
       testSpectrum();
+      testEventTools();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');
   console.log('OK analysis and MCP tests');
