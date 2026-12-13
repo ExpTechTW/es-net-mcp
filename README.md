@@ -133,6 +133,8 @@ node server.mjs
 | `get_event_comparison` | 兩個視窗並排比較：PGA 比值、逐軸 RMS 比值、主頻差與各頻段能量占比 |
 | `get_storage_forecast` | 依近期成長率預測資料庫容量：每日位元組／幀數、保留期下的穩定狀態、磁碟剩餘空間可撐幾天 |
 | `get_sensor_uptime_analysis` | 區間內的可用性：狀態分鐘覆蓋率、有效幀覆蓋率、重啟次數與斷線區段 |
+| `get_waveform_summary` | 把一段波形降採樣成每桶每軸的 min／max／RMS 包絡，畫長區間時不必傳輸每個樣本 |
+| `get_polarization` | 三軸頻譜極化：各頻段的直線度、平面性與主要運動的方位角／入射角 |
 | `get_connection_status` | SSE 連線狀態、錯誤、幀計數（URL/bootId 預設遮罩） |
 | `get_dashboard` | **官網儀表板全部指標一次帶走**：頂部狀態、六個指標磚、波形 RMS/峰值、震度歷史（環不足時自動從 SQLite 補回，`historyCoverage` 標示來源與覆蓋率）、網路（auth/PHY/TX power/斷線原因）、系統（heap 細項/任務）、感測器與時間（傾斜/時鐘漂移/延遲）、電源與串流計數 |
 | `query_history` | 查本地 SQLite 歷史（重啟不消失）：時間區間內的每幀 intensity/PGA/RMS/峰值，可選帶原始 x/y/z 波形 |
@@ -150,7 +152,7 @@ node server.mjs
 
 ### 歷史分析範例
 
-以上 14 個工具均可用 `{}` 呼叫（`get_event_comparison` 另需 `compareFrom`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 的欄位（`ALTER TABLE ADD COLUMN`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒依序處理分析請求，單份報告使用同一份 SQLite 快照；頻譜與事件工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+以上 16 個工具均可用 `{}` 呼叫（`get_event_comparison` 另需 `compareFrom`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 的欄位（`ALTER TABLE ADD COLUMN`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒依序處理分析請求，單份報告使用同一份 SQLite 快照；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 | 想查的內容 | 工具 | 參數範例 |
 |---|---|---|
@@ -167,6 +169,8 @@ node server.mjs
 | 事件前後的能量與頻率差異 | `get_event_comparison` | `{"from":"2026-01-01T03:12:00+08:00","compareFrom":"2026-01-01T04:12:00+08:00","windowMs":60000}` |
 | 這顆硬碟還能錄多久 | `get_storage_forecast` | `{"days":7,"horizonDays":180}` |
 | 這週裝置與資料的可用率 | `get_sensor_uptime_analysis` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00"}` |
+| 把一段振動畫成波形圖 | `get_waveform_summary` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000,"buckets":240}` |
+| 這次振動是水平還是垂直、往哪個方向 | `get_polarization` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000,"bins":32}` |
 
 **時間與估計值**
 
@@ -189,6 +193,12 @@ node server.mjs
 `get_storage_forecast` 以最近 `days`（預設 7）天的實際寫入量推算每日成長，`bytesPerFrame` 取資料庫檔案與 WAL 的總位元組除以總幀數，因此已含狀態列的開銷。保留期大於 0 時會算出穩定狀態（`steadyState`）與還要幾天才會達到；保留期為 0 表示不再修剪，會出現 `unbounded_growth` 警示，`disk.daysUntilDiskFull` 則以目前成長率估算剩餘空間可撐幾天。記憶體資料庫沒有檔案，`disk` 為 `null`。
 
 `get_sensor_uptime_analysis` 同時看兩個覆蓋率：`statusCoveragePct` 是狀態列覆蓋的分鐘比例，`frameCoveragePct` 是有有效幀的分鐘比例，後者才是「真的收到可用資料」。狀態列缺超過兩分鐘即視為一段 `outages`，`uptime_s` 比上一列小則記為一次重啟。`longestOutageMs` 只涵蓋區間內記錄到的斷線，不包含區間開始前已發生的中斷。
+
+**波形與極化**
+
+`get_waveform_summary` 把 `windowMs` 內的樣本等分成 `buckets` 桶（預設 120，最多 1000），每桶回傳三軸與合成向量的 min／max／RMS，另附整段的 `peak`（最大單軸絕對值）與 `vectorPeak`（最大合成向量）。`bucketMs` 是每桶的標稱秒數，波形有缺口時時間軸會被壓縮，桶界只等分樣本、不對應真實時間差；`coveredMs` 是實際分析到的長度（同樣已壓縮缺口）。
+
+`get_polarization` 對三軸套用與 PSD 相同的 Hann 窗與去均值，再取交叉頻譜的實部組成 3×3 矩陣分解，逐頻段回傳 `rectilinearity`（越接近 1 越像直線運動）、`planarity` 與主要運動方向的 `azimuthDeg`／`incidenceDeg`。方位角以 +x 軸為 0、範圍 [0,180)：單站無法判斷沿這條線往哪一側傳播。入射角 0 表示垂直、90 表示水平。`axisEnergyShare` 是三軸能量占比，`horizontalToVerticalRatio` 在完全沒有垂直能量時為 `null`，`dominant` 是能量最大頻段的極化結果。樣本少於 8 個時不做 FFT，回傳空結果。頻帶能量是積分後的能量，`totalEnergy` 約等於該窗的變異量。
 
 ## 本地微型資料庫（SQLite）
 

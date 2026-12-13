@@ -8,7 +8,8 @@ import { ANALYSIS_TOOLS, analysisOptions } from './analysis.mjs';
 
 const names = ['get_history_stats', 'get_history_trend', 'query_status_history', 'check_data_quality',
   'get_health_report', 'get_noise_baseline', 'detect_events', 'get_spectrum', 'get_band_energy',
-  'get_event_detail', 'get_event_comparison', 'get_storage_forecast', 'get_sensor_uptime_analysis', 'get_daily_report'];
+  'get_event_detail', 'get_event_comparison', 'get_storage_forecast', 'get_sensor_uptime_analysis',
+  'get_waveform_summary', 'get_polarization', 'get_daily_report'];
 const date = '2025-01-01';
 const start = Date.parse(`${date}T00:00:00+08:00`);
 const range = { from: start, to: start + 120000 };
@@ -50,7 +51,7 @@ async function exerciseServer(file) {
       server.stdin.write(requests.map((r, id) => JSON.stringify({ jsonrpc: '2.0', id, ...r })).join('\n') + '\n');
     });
     const tools = replies.get(0).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 25);
+    assert.equal(new Set(tools).size, 27);
     for (const [i, name] of names.entries()) {
       assert.ok(tools.includes(name));
       const result = replies.get(i + 1);
@@ -68,8 +69,8 @@ async function exerciseServer(file) {
       assert.ok(forecast.dbBytes > 0);
       assert.ok(forecast.disk && forecast.disk.freeBytes > 0, JSON.stringify(forecast.disk));
       assert.equal(forecast.frames, 10);
-      assert.equal(replies.get(14).structuredContent.detection.count, 3); // get_daily_report, full local day
-      assert.equal(replies.get(15).isError, true);
+      assert.equal(replies.get(16).structuredContent.detection.count, 3); // get_daily_report, full local day
+      assert.equal(replies.get(17).isError, true);
     }
   } finally { clearTimeout(timer); await server.terminate(); }
 }
@@ -323,6 +324,85 @@ function testEventTools() {
   } finally { store.close(); }
 }
 
+function testWaveformAndPolarization() {
+  // One 5 Hz sine of amplitude 1.5, moved between the axes, so the envelope and
+  // the polarization geometry can both be checked against a known answer.
+  const hz = 5, sampleHz = 50, amplitude = 1.5;
+  const seed = on => {
+    const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+    for (let i = 0; i < 40; i++) {
+      const x = [], y = [], z = [];
+      for (let k = 0; k < 25; k++) {
+        const v = amplitude * Math.sin(2 * Math.PI * hz * ((i * 25 + k) / sampleHz));
+        x.push(on === 'x' ? v : 0);
+        y.push(on === 'y' ? v : 0);
+        z.push(on === 'z' ? v : 0);
+      }
+      store.insertFrame({ receivedAt: start + i * 500, ts: start + i * 500 - 10, frameId: i,
+        n: 25, x, y, z, sensorOnline: true, intensity: 1 });
+    }
+    return store;
+  };
+  const win = { ...range, windowMs: 10000 };
+
+  const horizontal = seed('x');
+  try {
+    const env = horizontal.runAnalysis('get_waveform_summary', { ...win, buckets: 20 });
+    assert.equal(env.sampleRateHz, 50);
+    assert.equal(env.samples, 500);
+    assert.equal(env.frames, 20);
+    assert.equal(env.bucketCount, 20);
+    assert.equal(env.bucketMs, 500);
+    assert.equal(env.coveredMs, 10000);
+    assert.equal(env.envelope.x.max.length, 20);
+    // 5 Hz at 50 Hz sampling hits sin(pi/5) = 0.951 at best, never a full peak.
+    assert.ok(env.envelope.x.max[0] > 1.4 && env.envelope.x.max[0] < amplitude, `max ${env.envelope.x.max[0]}`);
+    assert.ok(env.envelope.x.min[0] < -1.4, `min ${env.envelope.x.min[0]}`);
+    assert.ok(Math.abs(env.envelope.x.rms[0] - amplitude / Math.SQRT2) < 0.01, `rms ${env.envelope.x.rms[0]}`);
+    assert.deepEqual(env.envelope.y.rms.slice(0, 3), [0, 0, 0]);
+    assert.equal(env.envelope.vector.rms.length, 20);
+    assert.equal(env.peak.axis, 'x');
+    assert.ok(env.peak.value > 1.4 && env.peak.value < amplitude);
+    assert.ok(env.vectorPeak.value > 1.4);
+    assert.ok(env.peak.at > env.windowStart);
+    const fallback = horizontal.runAnalysis('get_waveform_summary', win);
+    assert.equal(fallback.bucketCount, 120);
+
+    const pol = horizontal.runAnalysis('get_polarization', { ...win, bins: 32 });
+    assert.equal(pol.sampleRateHz, 50);
+    assert.equal(pol.bins, 32);
+    assert.equal(pol.bands.length, 32);
+    assert.ok(Math.abs(pol.frequencyStepHz - 0.684) < 0.01, `step ${pol.frequencyStepHz}`);
+    // The band energies are PSD integrated, so the total is the signal variance.
+    assert.ok(Math.abs(pol.totalEnergy - amplitude ** 2 / 2) < 0.2, `energy ${pol.totalEnergy}`);
+    assert.ok(pol.axisEnergyShare.x > 0.99, `share ${JSON.stringify(pol.axisEnergyShare)}`);
+    assert.ok(pol.axisEnergyShare.y < 0.001 && pol.axisEnergyShare.z < 0.001);
+    assert.equal(pol.horizontalToVerticalRatio, null); // nothing on z at all
+    assert.ok(Math.abs(pol.dominant.frequencyHz - hz) < 0.4, `dominant ${pol.dominant.frequencyHz}`);
+    // Motion along x: rectilinear, horizontal, and pointing at the +x axis.
+    assert.ok(pol.dominant.rectilinearity > 0.95, `rectilinearity ${pol.dominant.rectilinearity}`);
+    assert.ok(pol.dominant.incidenceDeg > 85, `incidence ${pol.dominant.incidenceDeg}`);
+    assert.ok(pol.dominant.azimuthDeg < 5 || pol.dominant.azimuthDeg > 175, `azimuth ${pol.dominant.azimuthDeg}`);
+    assert.ok(pol.bands.every(b => b.energy >= 0 && b.energyShare >= 0));
+
+    const none = horizontal.runAnalysis('get_waveform_summary', { from: start + 3600000, to: start + 7200000 });
+    assert.equal(none.samples, 0);
+    assert.equal(none.envelope, null);
+    const noWave = horizontal.runAnalysis('get_polarization', { from: start + 3600000, to: start + 7200000 });
+    assert.equal(noWave.bins, 0);
+    assert.equal(noWave.dominant, null);
+  } finally { horizontal.close(); }
+
+  const vertical = seed('z');
+  try {
+    const pol = vertical.runAnalysis('get_polarization', { ...win, bins: 32 });
+    assert.ok(pol.axisEnergyShare.z > 0.99);
+    assert.ok(pol.dominant.incidenceDeg < 5, `incidence ${pol.dominant.incidenceDeg}`);
+    assert.ok(pol.dominant.rectilinearity > 0.95);
+    assert.equal(pol.horizontalToVerticalRatio, 0); // no horizontal motion at all
+  } finally { vertical.close(); }
+}
+
 if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
   await import('./server.mjs');
@@ -342,6 +422,11 @@ if (!isMainThread) {
   assert.equal(analysisOptions('get_storage_forecast', {}).horizonDays, 90);
   assert.throws(() => analysisOptions('get_storage_forecast', { days: 0 }), /Invalid/);
   assert.throws(() => analysisOptions('get_sensor_uptime_analysis', { limit: 0 }), /Invalid/);
+  assert.equal(analysisOptions('get_waveform_summary', {}).windowMs, 60000);
+  assert.equal(analysisOptions('get_waveform_summary', {}).buckets, 120);
+  assert.throws(() => analysisOptions('get_waveform_summary', { buckets: 5 }), /Invalid/);
+  assert.equal(analysisOptions('get_polarization', {}).bins, 16);
+  assert.throws(() => analysisOptions('get_polarization', { bins: 2 }), /Invalid/);
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
@@ -353,6 +438,7 @@ if (!isMainThread) {
       testLargeRange();
       testSpectrum();
       testEventTools();
+      testWaveformAndPolarization();
       testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');

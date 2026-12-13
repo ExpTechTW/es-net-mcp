@@ -79,6 +79,16 @@ export const ANALYSIS_TOOLS = [
     ...range,
     limit: integer(1, 200, 20, 'Maximum restarts and outages to list.'),
   }),
+  tool('get_waveform_summary', 'Chart-ready waveform envelope: per-bucket min, max and RMS for each axis, so a long window can be plotted without transferring every stored sample.', {
+    ...range, ...cadence,
+    windowMs: integer(1000, 600000, 60000, 'Length of the waveform window to summarise, from the start of the range.'),
+    buckets: integer(10, 1000, 120, 'Number of equal time buckets in the envelope.'),
+  }),
+  tool('get_polarization', 'Three-axis spectral polarization of the waveform: rectilinearity, planarity and the azimuth/incidence of the dominant motion per frequency band.', {
+    ...range, ...cadence,
+    windowMs: integer(1000, 600000, 10000, 'Length of the waveform window to analyse, from the start of the range.'),
+    bins: integer(4, 128, 16, 'Number of analysed frequency bands.'),
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -409,9 +419,9 @@ function fft(re, im) {
   }
 }
 
-// One-sided PSD of one axis: Hann taper, mean removal, zero padding to a power
-// of two. Units are stored XYZ acceleration squared per Hz.
-function powerSpectrum(signal, fs) {
+// Hann taper, mean removal and zero padding to a power of two, split out so the
+// polarization cross-spectra use exactly the same window as the PSD.
+function prepare(signal) {
   const n = signal.length;
   let size = 1;
   while (size < n) size <<= 1;
@@ -422,6 +432,12 @@ function powerSpectrum(signal, fs) {
   const re = new Float64Array(size), im = new Float64Array(size);
   for (let i = 0; i < n; i++) re[i] = (signal[i] - mean) * win[i];
   fft(re, im);
+  return { re, im, size, wss };
+}
+
+// One-sided PSD of one axis. Units are stored XYZ acceleration squared per Hz.
+function powerSpectrum(signal, fs) {
+  const { re, im, size, wss } = prepare(signal);
   const half = size / 2;
   const psd = new Float64Array(half);
   const scale = 2 / (fs * wss);
@@ -565,6 +581,154 @@ function eventComparison(db, o) {
   } };
 }
 
+// --- waveform envelope and polarization ------------------------------------
+
+// Chart-friendly envelope: one min/max/RMS triple per bucket and axis, so a
+// caller can plot a long window without transferring every stored sample.
+function waveformSummary(db, o) {
+  const w = readWaveform(db, o);
+  const empty = { windowMs: o.windowMs, sampleRateHz: null, samples: 0, frames: 0, windowStart: null,
+    bucketCount: 0, bucketMs: null, coveredMs: 0, envelope: null, peak: null, vectorPeak: null };
+  if (!w.frames || w.x.length < 2) return empty;
+  const fs = w.sampleRateHz;
+  const count = Math.min(o.buckets, w.x.length);
+  const per = w.x.length / count;
+  const round = v => +v.toPrecision(6);
+  const newAxis = () => ({ min: [], max: [], rms: [] });
+  const envelope = { x: newAxis(), y: newAxis(), z: newAxis(), vector: { max: [], rms: [] } };
+  for (let b = 0; b < count; b++) {
+    const first = Math.floor(b * per);
+    const last = b === count - 1 ? w.x.length : Math.floor((b + 1) * per);
+    for (const [key, signal] of [['x', w.x], ['y', w.y], ['z', w.z]]) {
+      let min = Infinity, max = -Infinity, squares = 0;
+      for (let i = first; i < last; i++) {
+        const v = signal[i];
+        if (v < min) min = v;
+        if (v > max) max = v;
+        squares += v * v;
+      }
+      envelope[key].min.push(round(min));
+      envelope[key].max.push(round(max));
+      envelope[key].rms.push(round(Math.sqrt(squares / (last - first))));
+    }
+    let peak = 0, squares = 0;
+    for (let i = first; i < last; i++) {
+      const m = Math.hypot(w.x[i], w.y[i], w.z[i]);
+      if (m > peak) peak = m;
+      squares += m * m;
+    }
+    envelope.vector.max.push(round(peak));
+    envelope.vector.rms.push(round(Math.sqrt(squares / (last - first))));
+  }
+  // A sample index maps to a wall time only because the derived sample rate is
+  // the sample count spread over the analysed span.
+  const firstMs = Date.parse(w.firstAt);
+  const at = index => new Date(firstMs + (index / fs) * 1000).toISOString();
+  let peakAbs = 0, peakIndex = 0, peakAxis = 'x';
+  for (const key of ['x', 'y', 'z']) {
+    for (let i = 0; i < w[key].length; i++) {
+      const v = Math.abs(w[key][i]);
+      if (v > peakAbs) { peakAbs = v; peakIndex = i; peakAxis = key; }
+    }
+  }
+  let vectorAbs = 0, vectorIndex = 0;
+  for (let i = 0; i < w.x.length; i++) {
+    const m = Math.hypot(w.x[i], w.y[i], w.z[i]);
+    if (m > vectorAbs) { vectorAbs = m; vectorIndex = i; }
+  }
+  return { windowMs: o.windowMs, sampleRateHz: round(fs), samples: w.x.length, frames: w.frames,
+    windowStart: w.firstAt, bucketCount: count, bucketMs: round((per / fs) * 1000),
+    coveredMs: round((w.x.length / fs) * 1000), envelope,
+    peak: { at: at(peakIndex), axis: peakAxis, value: round(peakAbs) },
+    vectorPeak: { at: at(vectorIndex), value: round(vectorAbs) } };
+}
+
+// Symmetric 3x3 Jacobi rotations. The cross-spectral matrix keeps only the
+// co-spectrum, so everything stays real and a rotation sweep diagonalises it.
+function eigen3(matrix) {
+  const a = [[matrix[0][0], matrix[0][1], matrix[0][2]], [matrix[1][0], matrix[1][1], matrix[1][2]],
+    [matrix[2][0], matrix[2][1], matrix[2][2]]];
+  const v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  for (let sweep = 0; sweep < 20; sweep++) {
+    const off = Math.abs(a[0][1]) + Math.abs(a[0][2]) + Math.abs(a[1][2]);
+    const trace = Math.abs(a[0][0]) + Math.abs(a[1][1]) + Math.abs(a[2][2]);
+    if (off <= 1e-12 * trace) break;
+    for (const [p, q] of [[0, 1], [0, 2], [1, 2]]) {
+      if (a[p][q] === 0) continue;
+      const theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+      const t = theta >= 0 ? 1 / (theta + Math.sqrt(theta * theta + 1)) : -1 / (-theta + Math.sqrt(theta * theta + 1));
+      const c = 1 / Math.sqrt(t * t + 1), s = t * c;
+      for (let k = 0; k < 3; k++) { const kp = a[k][p], kq = a[k][q]; a[k][p] = c * kp - s * kq; a[k][q] = s * kp + c * kq; }
+      for (let k = 0; k < 3; k++) { const pk = a[p][k], qk = a[q][k]; a[p][k] = c * pk - s * qk; a[q][k] = s * pk + c * qk; }
+      for (let k = 0; k < 3; k++) { const kp = v[k][p], kq = v[k][q]; v[k][p] = c * kp - s * kq; v[k][q] = s * kp + c * kq; }
+    }
+  }
+  const order = [0, 1, 2].sort((i, j) => a[j][j] - a[i][i]);
+  const values = order.map(i => Math.max(0, a[i][i]));
+  return { values, vectors: order.map(i => [v[0][i], v[1][i], v[2][i]]) };
+}
+
+// Rectilinearity, planarity and the direction of the dominant motion per band.
+// Azimuth is measured from +x inside [0,180) and incidence from the horizontal
+// plane, because one station cannot tell which way along the motion line the
+// wave travelled.
+function polarization(db, o) {
+  const w = readWaveform(db, o);
+  const empty = { windowMs: o.windowMs, sampleRateHz: null, samples: 0, frames: 0, windowStart: null,
+    bins: 0, frequencyStepHz: null, totalEnergy: 0, axisEnergyShare: null,
+    horizontalToVerticalRatio: null, dominant: null, bands: [] };
+  if (!w.frames || w.x.length < 8) return empty;
+  const fs = w.sampleRateHz;
+  const ax = prepare(w.x), ay = prepare(w.y), az = prepare(w.z);
+  const half = ax.size / 2, df = fs / ax.size;
+  const scale = (2 * df) / (fs * ax.wss); // PSD scale folded together with the bin width
+  const bands = Math.min(o.bins, half - 1);
+  const per = Math.max(1, Math.floor((half - 1) / bands));
+  const rows = [];
+  const axisEnergy = [0, 0, 0];
+  let totalEnergy = 0, dominantIndex = 0;
+  for (let b = 0; b < bands; b++) {
+    const first = 1 + b * per; // bin 0 is the DC term the mean removal already took out
+    if (first >= half) break;
+    const last = b === bands - 1 ? half : Math.min(half, first + per);
+    const m = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    let energy = 0;
+    for (let k = first; k < last; k++) {
+      const xr = ax.re[k], xi = ax.im[k], yr = ay.re[k], yi = ay.im[k], zr = az.re[k], zi = az.im[k];
+      const sxx = (xr * xr + xi * xi) * scale, syy = (yr * yr + yi * yi) * scale, szz = (zr * zr + zi * zi) * scale;
+      m[0][0] += sxx; m[1][1] += syy; m[2][2] += szz;
+      m[0][1] += (xr * yr + xi * yi) * scale;
+      m[0][2] += (xr * zr + xi * zi) * scale;
+      m[1][2] += (yr * zr + yi * zi) * scale;
+      axisEnergy[0] += sxx; axisEnergy[1] += syy; axisEnergy[2] += szz;
+      energy += sxx + syy + szz;
+    }
+    m[1][0] = m[0][1]; m[2][0] = m[0][2]; m[2][1] = m[1][2];
+    const { values, vectors } = eigen3(m);
+    const [l1, l2, l3] = values, v = vectors[0];
+    let azimuthDeg = +((Math.atan2(v[1], v[0]) * 180) / Math.PI).toFixed(2);
+    if (azimuthDeg < 0) azimuthDeg += 180;
+    rows.push({ frequencyHz: +(((first + last - 1) / 2) * df).toFixed(3), energy: +energy.toPrecision(6),
+      rectilinearity: l1 > 0 ? +(1 - (l2 + l3) / (2 * l1)).toFixed(4) : null,
+      planarity: l1 + l2 > 0 ? +(1 - (2 * l3) / (l1 + l2)).toFixed(4) : null,
+      azimuthDeg, incidenceDeg: +((Math.atan2(Math.hypot(v[0], v[1]), Math.abs(v[2])) * 180) / Math.PI).toFixed(2) });
+    totalEnergy += energy;
+    if (energy > rows[dominantIndex].energy) dominantIndex = rows.length - 1;
+  }
+  for (const row of rows) row.energyShare = totalEnergy ? +(row.energy / totalEnergy).toFixed(4) : 0;
+  const share = i => totalEnergy ? +(axisEnergy[i] / totalEnergy).toFixed(4) : 0;
+  const dominant = rows.length ? rows[dominantIndex] : null;
+  return { ...empty, sampleRateHz: +fs.toFixed(3), samples: w.x.length, frames: w.frames,
+    windowStart: w.firstAt, bins: rows.length, frequencyStepHz: +(per * df).toPrecision(4),
+    totalEnergy: +totalEnergy.toPrecision(6),
+    axisEnergyShare: { x: share(0), y: share(1), z: share(2) },
+    horizontalToVerticalRatio: axisEnergy[2] > 0 ? +((axisEnergy[0] + axisEnergy[1]) / axisEnergy[2]).toFixed(2) : null,
+    dominant: dominant && { frequencyHz: dominant.frequencyHz, energyShare: dominant.energyShare,
+      rectilinearity: dominant.rectilinearity, planarity: dominant.planarity,
+      azimuthDeg: dominant.azimuthDeg, incidenceDeg: dominant.incidenceDeg },
+    bands: rows };
+}
+
 // --- capacity and availability --------------------------------------------
 
 const perDay = (count, days) => days > 0 ? count / days : null;
@@ -702,6 +866,8 @@ export function analyze(db, name, o) {
     case 'get_event_comparison': return { ...bounds, ...eventComparison(db, o) };
     case 'get_storage_forecast': return { ...bounds, ...storageForecast(db, o) };
     case 'get_sensor_uptime_analysis': return { ...bounds, ...uptimeAnalysis(db, o) };
+    case 'get_waveform_summary': return { ...bounds, ...waveformSummary(db, o) };
+    case 'get_polarization': return { ...bounds, ...polarization(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);
