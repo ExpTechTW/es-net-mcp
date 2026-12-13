@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Worker, isMainThread } from 'node:worker_threads';
+import { openStoreSafe, SQLITE_AVAILABLE } from './db.mjs';
+import { ANALYSIS_TOOLS, analysisOptions } from './analysis.mjs';
+
+const names = ['get_history_stats', 'get_history_trend', 'query_status_history', 'check_data_quality',
+  'get_health_report', 'get_noise_baseline', 'detect_events', 'get_daily_report'];
+const date = '2025-01-01';
+const start = Date.parse(`${date}T00:00:00+08:00`);
+const range = { from: start, to: start + 120000 };
+const frame = (i, value, extra = {}) => ({
+  receivedAt: start + i * 500, ts: start + i * 500 - 10, frameId: i,
+  x: [value], y: [0], z: [0], sensorOnline: true, intensity: i / 10, ...extra,
+});
+
+async function exerciseServer(file) {
+  // The worker entry below mocks only the network. Use the real JSON-RPC streams.
+  const server = new Worker(new URL(import.meta.url), {
+    stdin: true, stdout: true, stderr: true,
+    argv: file ? ['--db', file, '--db-retention-days', '0'] : ['--no-db'],
+  });
+  let buffer = '';
+  const calls = names.map(name => ({ method: 'tools/call', params: { name, arguments: name === 'get_daily_report' ? { date } : range } }));
+  const requests = [{ method: 'tools/list' }, ...calls];
+  if (file) requests.push({ method: 'tools/call', params: { name: 'detect_events', arguments: { threshold: -1 } } });
+  const replies = new Map();
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`RPC timeout after ${replies.size} replies`)), 20000);
+      server.on('error', reject);
+      server.stderr.resume();
+      server.stdout.setEncoding('utf8');
+      server.stdout.on('data', chunk => {
+        buffer += chunk;
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+        for (const line of lines) {
+          const { id, result } = JSON.parse(line);
+          replies.set(id, result);
+        }
+        if (replies.size === requests.length) resolve();
+      });
+      server.stdin.write(requests.map((r, id) => JSON.stringify({ jsonrpc: '2.0', id, ...r })).join('\n') + '\n');
+    });
+    const tools = replies.get(0).tools.map(t => t.name);
+    assert.equal(new Set(tools).size, 19);
+    for (const [i, name] of names.entries()) {
+      assert.ok(tools.includes(name));
+      const result = replies.get(i + 1);
+      assert.ok(!result.isError, result.content[0].text);
+      const data = result.structuredContent;
+      assert.deepEqual(JSON.parse(result.content[0].text), data);
+      if (!file) assert.equal(data.enabled, false);
+      else assert.equal(data.from, new Date(start).toISOString());
+      assert.doesNotMatch(JSON.stringify(data), /private-ssid|chipId|hostname|bssid/i);
+    }
+    if (file) {
+      assert.equal(replies.get(7).structuredContent.count, 2); // [start, start + 120s)
+      assert.equal(replies.get(8).structuredContent.detection.count, 3); // full local day
+      assert.equal(replies.get(9).isError, true);
+    }
+  } finally { clearTimeout(timer); await server.terminate(); }
+}
+
+async function testHistory(file) {
+  const store = openStoreSafe({ dbPath: file, retentionDays: 0, identity: true });
+  assert.ok(store.enabled, store.reason);
+  const call = (name, args = {}) => store.runAnalysis(name, { ...range, ...args });
+  try {
+    const empty = await store.runAnalysis('get_daily_report', { date });
+    assert.equal(empty.summary.peakAt, null);
+    assert.equal(empty.baseline.vectorRms.p95, null);
+    assert.equal(empty.health.level, 'unknown');
+    assert.equal(empty.detection.count, 0);
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(file);
+    try {
+      const status = db.prepare('INSERT INTO status_log(ts, uptime_s, heap_free, heap_total, rssi, cpu0, vin) VALUES (?,?,?,?,?,?,?)');
+      status.run(start, 400, 200, 1000, -55, 30, 5);
+      status.run(start + 60000, 10, 50, 1000, -85, 98, 4.9);
+      db.prepare('INSERT INTO net_log(ts, ssid) VALUES (?,?)').run(start, 'private-ssid');
+    } finally { db.close(); }
+    store.insertFrame(frame(-1, 111));
+    for (const [i, pga] of [1, 8, 2, 10, 3].entries()) store.insertFrame(frame(i, pga));
+    store.insertFrame(frame(5, 999, { sensorOnline: false }));
+    store.insertFrame(frame(6, 888, { sensorError: true }));
+    store.insertFrame(frame(120, 20, { intensity: null }));
+    store.insertFrame(frame(240, 99)); // exclusive upper bound
+    const stats = await call('get_history_stats');
+    assert.equal(stats.frames, 6);
+    assert.equal(stats.samples, 6);
+    assert.equal(stats.pga.p50, 3);
+    assert.equal(stats.pga.p95, 20);
+    assert.equal(stats.triggeredFrames, 3);
+    assert.equal(stats.peakAt, new Date(start + 60000).toISOString());
+    assert.equal(stats.intensityDistribution.unknown, 1);
+    const trend = await call('get_history_trend', { interval: 'minute' });
+    assert.deepEqual(trend.buckets.map(b => b.frames), [5, 1]);
+    const page = await call('query_status_history', { limit: 1 });
+    assert.equal(page.hasMore, true);
+    assert.equal(page.rows[0].uptimeS, 10);
+    assert.equal((await call('query_status_history', { offset: 1 })).rows[0].rssi, -55);
+    const q = await call('check_data_quality');
+    assert.equal(q.offlineFrames, 1);
+    assert.equal(q.errorFrames, 1);
+    assert.equal(q.gapCount, 1);
+    assert.equal(q.missingIds, 113);
+    assert.equal(q.meanReceiveMinusDeviceMs, 10);
+    assert.equal(q.sampleHz, 2);
+    const health = await call('get_health_report');
+    assert.equal(health.level, 'warning');
+    for (const warning of ['possible_restart', 'low_heap', 'weak_wifi', 'sensor_fault', 'high_cpu']) assert.ok(health.warnings.includes(warning));
+    const base = await call('get_noise_baseline', { maxPga: 3 });
+    assert.equal(base.pga.frames, 3);
+    assert.equal(base.vectorRms.p50, 2);
+    assert.equal(base.vectorRms.rms, Math.sqrt(14 / 3));
+    const events = await call('detect_events', { limit: 1 });
+    assert.equal(events.count, 2);
+    assert.ok(events.truncated);
+    assert.equal(events.events[0].maxPga, 20);
+    const merged = await call('detect_events', { minFrames: 2 });
+    assert.equal(merged.count, 1);
+    assert.equal(merged.events[0].durationMs, 1500);
+    assert.equal((await call('detect_events', { mergeGapMs: 0 })).count, 3);
+    const adaptive = await call('detect_events', { method: 'sta_lta', staFrames: 1, ltaFrames: 4, ratio: 2 });
+    assert.equal(adaptive.count, 1); // warm up before the spike and reset after sensor faults
+    assert.equal(adaptive.events[0].maxPga, 10);
+    assert.equal(adaptive.events[0].maxRatio, 400 / 169);
+    const daily = await store.runAnalysis('get_daily_report', { date });
+    assert.equal(daily.summary.maxPga, 99);
+    assert.equal(daily.detection.count, 3);
+    assert.equal(daily.health.status.rows, 2);
+    await assert.rejects(call('get_history_trend', { interval: 'minute', to: start + 3 * 86400000 }), /2000/);
+    assert.equal((await call('get_history_stats')).maxPga, 20); // queue recovers
+  } finally { store.close(); }
+}
+
+function testLargeRange() {
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  try {
+    for (let i = 0; i < 5100; i++) store.insertFrame(frame(i, i === 5099 ? 42 : 1, { receivedAt: start }));
+    store.insertFrame(frame(5099, 42, { receivedAt: start }));
+    store.insertFrame(frame(1, 1, { receivedAt: start + 500 }));
+    const q = store.runAnalysis('check_data_quality', range);
+    assert.equal(q.frames, 5102);
+    assert.equal(q.duplicateFrames, 1);
+    assert.equal(q.idRegressions, 1);
+    assert.equal(q.clockRegressions, 1);
+    assert.equal(store.runAnalysis('get_history_stats', range).maxPga, 42);
+    assert.equal(store.runAnalysis('detect_events', range).events[0].triggeredFrames, 1);
+  } finally { store.close(); }
+}
+
+if (!isMainThread) {
+  globalThis.fetch = () => new Promise(() => {});
+  await import('./server.mjs');
+} else {
+  assert.deepEqual(ANALYSIS_TOOLS.map(t => t.name), names);
+  assert.throws(() => analysisOptions('detect_events', { from: 2, to: 1 }), /precede/);
+  assert.throws(() => analysisOptions('detect_events', { method: 'sta_lta', ltaFrames: 2 }), /STA\/LTA/);
+  assert.throws(() => analysisOptions('get_daily_report', { date: '2025-02-29' }), /Invalid/);
+  assert.throws(() => analysisOptions('get_history_trend', { interval: 'bogus' }), /Invalid/);
+  assert.throws(() => analysisOptions('query_status_history', { limit: 0 }), /Invalid/);
+  assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
+  await exerciseServer(null);
+  if (SQLITE_AVAILABLE) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-analysis-'));
+    const file = path.join(dir, 'test.db');
+    try {
+      await testHistory(file);
+      await exerciseServer(file);
+      testLargeRange();
+    } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
+  } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');
+  console.log('OK analysis and MCP tests');
+}

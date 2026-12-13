@@ -55,7 +55,7 @@ ES_NET_REDACT=0 node server.mjs       # 脫敏關
 
 ## 環境變數（完整清單）
 
-所有設定都能用環境變數給，**CLI 旗標優先於環境變數**。共 8 個：
+所有設定都能用環境變數給，**CLI 旗標優先於環境變數，環境變數優先於 `--config` 檔**。共 11 個：
 
 | 環境變數 | 對應旗標 | 預設 | 說明 |
 |---|---|---|---|
@@ -67,6 +67,9 @@ ES_NET_REDACT=0 node server.mjs       # 脫敏關
 | `ES_NET_DB` | `--db <FILE>` | 平台預設路徑 | SQLite 歷史檔路徑；設 `off` 等同 `--no-db` |
 | `ES_NET_DB_RETENTION_DAYS` | `--db-retention-days <n>` | `7` | 保留天數；`0` = 永久保留 |
 | `ES_NET_DB_IDENTITY` | `--db-identity` / `--no-db-identity` | 關 | opt-in 身分欄位（SSID/BSSID/IP/gateway/DNS/hostname/chipId…） |
+| `ES_NET_CONFIG` | `--config <FILE>` | — | JSON 設定檔；優先序為 CLI > 環境變數 > 設定檔 |
+| `ES_NET_HISTORY_CAP` | `--history-cap <n>` | `2000` | 記憶體內保留的幀數，供即時工具與波形視窗使用 |
+| `ES_NET_STALL_MS` | `--stall-ms <n>` | `20000` | 已連線但這麼久沒有新資料就重新連線（最小 `1000`） |
 
 ### 連線 URL 的優先順序
 
@@ -122,14 +125,52 @@ node server.mjs
 | `get_device_info` | 裝置資訊（快取，`waitMs` 可等第一幀；MAC/hostname/chipId/bootId/sha 預設遮罩） |
 | `get_device_status` | 最新狀態：heap/CPU/WiFi/RSSI/sensor/time/power/tasks（SSID/BSSID/IP 預設遮罩） |
 | `get_latest_samples` | 最新一幀 x/y/z + summary（last sample、max \|v\|、intensity bucket） |
-| `get_sample_window` | 近 `windowMs` 聚合：幀數、樣本數、max intensity/a/vector；可選 `includeSeries` 拉序列 |
-| `stream_samples` | 即時等下 N 幀（地震當下抓波形用） |
+| `get_sample_window` | 近 `windowMs` 聚合：幀數、樣本數、max intensity/a/vector，並以 `windowCoverage` 回報記憶體環能覆蓋多少視窗；可選 `includeSeries` 拉序列 |
+| `stream_samples` | 即時等下 N 幀（地震當下抓波形用）；`includeWaveform` 一併回傳 x/y/z，環滿時仍照樣收到新幀 |
 | `get_connection_status` | SSE 連線狀態、錯誤、幀計數（URL/bootId 預設遮罩） |
-| `get_dashboard` | **官網儀表板全部指標一次帶走**：頂部狀態、六個指標磚、波形 RMS/峰值、震度歷史、網路（auth/PHY/TX power/斷線原因）、系統（heap 細項/任務）、感測器與時間（傾斜/時鐘漂移/延遲）、電源與串流計數 |
+| `get_dashboard` | **官網儀表板全部指標一次帶走**：頂部狀態、六個指標磚、波形 RMS/峰值、震度歷史（環不足時自動從 SQLite 補回，`historyCoverage` 標示來源與覆蓋率）、網路（auth/PHY/TX power/斷線原因）、系統（heap 細項/任務）、感測器與時間（傾斜/時鐘漂移/延遲）、電源與串流計數 |
 | `query_history` | 查本地 SQLite 歷史（重啟不消失）：時間區間內的每幀 intensity/PGA/RMS/峰值，可選帶原始 x/y/z 波形 |
 | `export_history` | 把歷史匯出成 CSV 或 JSONL 檔（回傳 `path`/`rows`/`bytes`） |
 | `get_db_stats` | 資料庫狀態：引擎、檔案路徑與大小、幀數、首/末幀時間、狀態列數、保留天數 |
 | `get_identity` | 讀 opt-in 的身分紀錄（SSID/BSSID/IP/gateway/DNS/hostname/chipId…）；未開啟時回報如何啟用 |
+| `get_history_stats` | 有效幀數、樣本數、PGA 最小／平均／最大值、P50／P95／P99、峰值時間、震度分布、達 `threshold` 的幀數與估計覆蓋率 |
+| `get_history_trend` | 從 `from` 起按 `interval` 分組，支援 `minute`、`hour`（預設）、`day`。僅列有有效資料的時段，查詢範圍最多 2,000 個區間 |
+| `query_status_history` | 查詢每分鐘的運行秒數、記憶體、RSSI、雙核 CPU、電壓、電流與任務數。`order` 預設 `desc`，可改 `asc`。`limit` 預設 100，最多 2,000，搭配 `offset`、`hasMore` 分頁 |
+| `check_data_quality` | 檢查序號缺漏、重複、時間倒退、接收間隔、離線、空幀和錯誤幀，估算覆蓋率、取樣率、收訊時間差與抖動 |
+| `get_health_report` | 結合狀態歷史與資料品質，回傳 `level`、`warnings` 及判定依據 |
+| `get_noise_baseline` | 估計背景 PGA 與三軸合成 RMS 的分布，可用 `maxPga` 排除大幅振動 |
+| `detect_events` | 以 PGA 或 STA/LTA 找出振動候選事件，依峰值排序並合併鄰近觸發幀 |
+| `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
+
+### 歷史分析範例
+
+以上 8 個分析工具均可用 `{}` 呼叫。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。直接讀取既有資料表，不需要升級資料庫。檔案型資料庫會由背景執行緒依序處理分析請求，單份報告使用同一份 SQLite 快照，只查幀摘要及數值狀態，不讀波形或身分紀錄。
+
+| 想查的內容 | 工具 | 參數範例 |
+|---|---|---|
+| 過去 24 小時有多少幀達到 PGA 門檻 | `get_history_stats` | `{"threshold":8}` |
+| 台灣時間某日逐小時趨勢 | `get_history_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","interval":"hour"}` |
+| 最近 10 筆裝置狀態 | `query_status_history` | `{"limit":10}` |
+| 預期每秒兩幀時的資料品質 | `check_data_quality` | `{"frameMs":500}` |
+| 過去 24 小時裝置健康 | `get_health_report` | `{}` |
+| 排除 PGA 大於 5 的振動後估算背景值 | `get_noise_baseline` | `{"maxPga":5}` |
+| 至少兩幀達門檻的前五大事件 | `detect_events` | `{"threshold":8,"minFrames":2,"limit":5}` |
+| 相對於近期背景突然增強的振動 | `detect_events` | `{"method":"sta_lta","staFrames":2,"ltaFrames":60,"ratio":3}` |
+| 指定台灣日期的日報 | `get_daily_report` | `{"date":"2026-01-01","utcOffsetMinutes":480}` |
+
+**時間與估計值**
+
+- 日報以外的分析工具預設查最近 24 小時。`from` 含起點、`to` 不含終點，依主機接收時間篩選。接受 epoch 毫秒或含時區的 ISO 時間，單獨日期依 UTC 零時解讀。回傳時間使用 UTC。狀態時間已向下取整至分鐘。
+- 日報使用 `date`（`YYYY-MM-DD`）與固定的 `utcOffsetMinutes`，預設 `480`。今天只計到查詢時刻，不接受未來日期。日報支援與事件偵測相同的參數。
+- PGA 使用每幀三軸向量長度最大值，沿用 XYZ 單位。分位數採最近秩法。統計、趨勢及基準按有效資料列計算，排除離線、錯誤、空幀與無 PGA 的資料。`vectorRms` 的分位數按每幀合成 RMS 計算，`rms` 為各幀等權的均方根。沒有資料時統計量為 `null`，計數為 0。
+- `frameMs` 預設 500。覆蓋率為有效幀數除以查詢期間預期幀數（向上取整），最高 100%。覆蓋率與事件偵測會略過相鄰且序號與裝置時間皆相同的重複幀。接收間隔超過 1.5 倍 `frameMs` 視為缺口，列出前 20 個。`missingIds` 為相鄰序號向前跳號的估計值。`meanReceiveMinusDeviceMs` 也受裝置時鐘偏差影響。
+- 健康判定採經驗門檻。RSSI 低於 −80 dBm、可用記憶體低於 10%、單核心 CPU 達 95%、覆蓋率低於 95%、資料缺口、序號或時鐘異常、感測器錯誤及運行秒數下降等情況會產生警示。完全沒有資料時回傳 `unknown`。
+
+**事件判讀**
+
+預設 `method: "pga"` 以 PGA ≥ `threshold`（預設 8）觸發。`method: "sta_lta"` 比較短窗與長窗的平均三軸振動能量，長窗包含短窗，需累積完整長窗才開始判定。預設短窗 2 幀、長窗 60 幀、比值門檻 3。裝置時間中斷、序號不連續或感測器異常會重設視窗。日報中 `summary.triggeredFrames` 始終使用固定 PGA 門檻。
+
+觸發幀中間的安靜時間不超過 `mergeGapMs`（預設 2,000）時可合併。`minFrames` 預設 1。事件結束時間估為最後觸發幀的接收時間加 `frameMs`，不超出查詢範圍。`count` 是符合條件的總數，`events` 只列最強的 `limit` 筆（預設 20，最多 500）。事件按查詢即時計算，不另存或主動通知。**單站振動可能來自碰撞或施工，無法單憑觸發結果確認地震。**
 
 ## 本地微型資料庫（SQLite）
 
@@ -191,5 +232,11 @@ npx（已發佈）或在地 `--prefix`，見 [`mcp-config.json`](./mcp-config.js
 - [`decode.mjs`](./decode.mjs) — info/status/data 二進位封包解碼器（含 CRC、Exp-Golomb、`redact()`；status v1/v2/v3）
 - [`dashboard.mjs`](./dashboard.mjs) — 官網儀表板指標：RSSI 等級、傾斜角、auth/PHY/斷線原因標籤、RMS/峰值、震度歷史、串流統計
 - [`db.mjs`](./db.mjs) — 本地 SQLite 歷史（`node:sqlite`）：建表/批次寫入/查詢/匯出/保留期清理，模組缺失時自動降級為停用
+- [`analysis.mjs`](./analysis.mjs) 與 [`analysis-worker.mjs`](./analysis-worker.mjs) — 歷史分析工具定義、查詢、振動偵測與背景執行
+- [`config.mjs`](./config.mjs) — `--config` JSON 設定檔載入與 MCP 工具參數的 JSON-Schema 子集驗證
+- [`fixtures.mjs`](./fixtures.mjs) — 測試用 DATA 幀編碼器（對應 `decode.mjs` 的 Exp-Golomb 規則），可合成裝置串流
+- [`test-config.mjs`](./test-config.mjs) — 設定檔鍵值/型別/範圍與 `validateArgs` 的通過及錯誤案例
+- [`test-analysis.mjs`](./test-analysis.mjs) — 合成歷史資料、分析結果、時間邊界及 MCP JSON-RPC 測試
+- [`test-live.mjs`](./test-live.mjs) — 以假 SSE 裝置驅動真實 server：環滿仍可串流、重播去重、停滯重連、SQLite 補回與串流匯出
 - [`test-decode.mjs`](./test-decode.mjs) — 離線合成樣本驗證解碼器（含 v3）+ 儀表板指標 + 脫敏（樣本為合成資料，非實機擷取）
 - [`test-db.mjs`](./test-db.mjs) — 資料庫測試：寫入/查詢/篩選/波形還原/匯出/重開後仍在

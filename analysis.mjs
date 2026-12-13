@@ -1,0 +1,318 @@
+// Read-only analysis over existing frame summaries and numeric status records.
+import { intensityBucket } from './decode.mjs';
+
+const DAY = 86400000;
+const iso = ms => ms == null ? null : new Date(ms).toISOString();
+const integer = (minimum, maximum, value, description) => ({ type: 'integer', minimum, maximum, default: value, description });
+const time = description => ({ type: ['string', 'integer'], description });
+const range = {
+  from: time('Inclusive receive time, ISO with zone or epoch ms. Defaults to 24 hours before to.'),
+  to: time('Exclusive receive time, ISO with zone or epoch ms. Defaults to now.'),
+};
+const cadence = { frameMs: integer(1, 60000, 500, 'Expected frame interval in ms for gap and coverage estimates.') };
+const trigger = {
+  method: { type: 'string', enum: ['pga', 'sta_lta'], default: 'pga', description: 'Fixed PGA or short/long mean energy ratio.' },
+  threshold: { type: 'number', exclusiveMinimum: 0, default: 8, description: 'PGA threshold in stored XYZ vector units for pga mode and summary counts.' },
+  ratio: { type: 'number', exclusiveMinimum: 0, default: 3, description: 'Trigger ratio for sta_lta mode.' },
+  staFrames: integer(1, 1000, 2, 'Short energy window in frames.'),
+  ltaFrames: integer(2, 10000, 60, 'Long energy window in frames, includes the short window.'),
+  mergeGapMs: integer(0, 60000, 2000, 'Maximum quiet time between triggers in an event.'),
+  minFrames: integer(1, 10000, 1, 'Minimum triggered frames per event.'),
+  limit: integer(1, 500, 20, 'Number of strongest events to return.'),
+};
+function tool(name, description, properties) {
+  return { name, description: `${description} Requires local SQLite history.`, inputSchema: { type: 'object', properties, additionalProperties: false } };
+}
+export const ANALYSIS_TOOLS = [
+  tool('get_history_stats', 'Frame/sample counts, PGA statistics and percentiles, peak time, intensity distribution and coverage.', {
+    ...range, ...cadence, threshold: trigger.threshold,
+  }),
+  tool('get_history_trend', 'Aggregate nonempty receive-time buckets aligned to from. At most 2000 intervals.', {
+    ...range, interval: { type: 'string', enum: ['minute', 'hour', 'day'], default: 'hour' },
+  }),
+  tool('query_status_history', 'Numeric minute-level uptime, heap, RSSI, CPU, power and task history.', {
+    ...range, limit: integer(1, 2000, 100, 'Rows per page.'), offset: integer(0, 10000000, 0, 'Rows to skip.'),
+    order: { type: 'string', enum: ['asc', 'desc'], default: 'desc' },
+  }),
+  tool('check_data_quality', 'Check adjacent frame IDs, gaps, clock anomalies, sample rate, sensor errors and estimated coverage.', { ...range, ...cadence }),
+  tool('get_health_report', 'Historical device health based on status, sensor errors and data gaps.', { ...range, ...cadence }),
+  tool('get_noise_baseline', 'Estimate typical vector RMS and PGA percentiles from valid frames, optionally excluding large peaks.', {
+    ...range, maxPga: { type: 'number', exclusiveMinimum: 0, description: 'Exclude frames with PGA above this value.' },
+  }),
+  tool('detect_events', 'Find vibration candidates by PGA or STA/LTA and merge nearby triggers. Does not confirm earthquakes.', { ...range, ...cadence, ...trigger }),
+  tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
+    date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
+    utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
+    ...cadence, ...trigger,
+  }),
+];
+
+function timestamp(value) {
+  if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
+  if (typeof value === 'string') {
+    const m = /^(\d{4}-\d\d-\d\d)(?:T\d\d:\d\d(?::\d\d(?:\.\d{1,3})?)?(?:Z|[+-]\d\d:\d\d))?$/.exec(value);
+    if (!m || !Number.isFinite(Date.parse(m[1])) || iso(Date.parse(m[1])).slice(0, 10) !== m[1]) throw new Error('Invalid ISO date or timestamp with zone');
+    value = Date.parse(value);
+  }
+  if (!Number.isSafeInteger(value) || !Number.isFinite(new Date(value).getTime())) throw new Error('Invalid timestamp');
+  return value;
+}
+
+export function analysisOptions(name, args, now = Date.now()) {
+  const spec = ANALYSIS_TOOLS.find(t => t.name === name).inputSchema.properties;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected an arguments object');
+  for (const key of Object.keys(args)) if (!Object.hasOwn(spec, key)) throw new Error(`Unknown parameter: ${key}`);
+  const o = {};
+  for (const [key, rule] of Object.entries(spec)) {
+    const v = Object.hasOwn(args, key) ? args[key] : rule.default;
+    if (v === undefined) continue;
+    if ((rule.type === 'integer' && (!Number.isSafeInteger(v) || v < rule.minimum || v > rule.maximum)) ||
+        (rule.type === 'number' && (!Number.isFinite(v) || v <= rule.exclusiveMinimum)) ||
+        (rule.type === 'string' && typeof v !== 'string') || (rule.enum && !rule.enum.includes(v))) throw new Error(`Invalid ${key}`);
+    o[key] = v;
+  }
+  if (o.method === 'sta_lta' && (o.staFrames >= o.ltaFrames || o.ratio <= 1 || o.ratio > o.ltaFrames / o.staFrames)) {
+    throw new Error('STA/LTA requires staFrames < ltaFrames and 1 < ratio <= ltaFrames / staFrames');
+  }
+  if (name === 'get_daily_report') {
+    const shift = o.utcOffsetMinutes * 60000;
+    o.date ??= iso(now + shift).slice(0, 10);
+    if (!/^\d{4}-\d\d-\d\d$/.test(o.date)) throw new Error('Expected date YYYY-MM-DD');
+    o.from = timestamp(o.date) - shift;
+    if (o.from > now) throw new Error('Future report date');
+    o.to = Math.min(o.from + DAY, now + 1);
+  } else {
+    o.to = o.to === undefined ? now + 1 : timestamp(o.to);
+    o.from = o.from === undefined ? o.to - DAY : timestamp(o.from);
+    if (o.from >= o.to || !Number.isFinite(new Date(o.from).getTime())) throw new Error('from must precede to');
+  }
+  return o;
+}
+
+const windowSql = 'recv_at >= ? AND recv_at < ?';
+const valid = 'online = 1 AND err = 0 AND n > 0 AND pga IS NOT NULL';
+const aggregates = `COUNT(*) AS frames, COALESCE(SUM(n),0) AS samples,
+  MIN(pga) AS minPga, AVG(pga) AS avgPga, MAX(pga) AS maxPga,
+  AVG(intensity) AS avgIntensity, MAX(intensity) AS maxIntensity`;
+
+function trend(db, o) {
+  const step = { minute: 60000, hour: 3600000, day: DAY }[o.interval];
+  if (Math.ceil((o.to - o.from) / step) > 2000) throw new Error('Over 2000 intervals; increase interval or shorten range');
+  const rows = db.prepare(`SELECT CAST((recv_at - ?) / ? AS INTEGER) AS bucket, ${aggregates}
+    FROM frames WHERE ${windowSql} AND ${valid} GROUP BY bucket ORDER BY bucket`).all(o.from, step, o.from, o.to);
+  const buckets = rows.map(({ bucket, ...r }) => {
+    const start = o.from + bucket * step;
+    return { from: iso(start), to: iso(Math.min(start + step, o.to)), ...r };
+  });
+  return { interval: o.interval, count: buckets.length, buckets };
+}
+
+function statusHistory(db, o) {
+  const dir = o.order === 'asc' ? 'ASC' : 'DESC';
+  const rows = db.prepare(`SELECT ts, uptime_s AS uptimeS, heap_free AS heapFree, heap_min AS heapMin,
+    heap_total AS heapTotal, rssi, cpu0, cpu1, vin, iin, tasks FROM status_log WHERE ts >= ? AND ts < ?
+    ORDER BY ts ${dir} LIMIT ? OFFSET ?`).all(o.from, o.to, o.limit + 1, o.offset);
+  const hasMore = rows.length > o.limit;
+  if (hasMore) rows.pop();
+  return { count: rows.length, offset: o.offset, hasMore, rows: rows.map(r => ({ ...r, tsIso: iso(r.ts) })) };
+}
+
+// Nearest-rank percentiles. SQLite sorts only numeric projections, never waveforms.
+function percentiles(db, o, expression, root = false) {
+  const row = db.prepare(`WITH ranked AS (
+      SELECT ${expression} AS v, ROW_NUMBER() OVER (ORDER BY ${expression}) AS pos, COUNT(*) OVER () AS total
+      FROM frames WHERE ${windowSql} AND ${valid} AND pga <= ? AND (${expression}) IS NOT NULL
+    ) SELECT COUNT(*) AS frames, MIN(v) AS min, AVG(v) AS mean, MAX(v) AS max,
+      MAX(CASE WHEN pos = (total*50+99)/100 THEN v END) AS p50,
+      MAX(CASE WHEN pos = (total*95+99)/100 THEN v END) AS p95,
+      MAX(CASE WHEN pos = (total*99+99)/100 THEN v END) AS p99 FROM ranked`)
+    .get(o.from, o.to, o.maxPga ?? Number.MAX_VALUE);
+  if (root) {
+    for (const k of ['min', 'max', 'p50', 'p95', 'p99']) if (row[k] != null) row[k] = Math.sqrt(row[k]);
+    row.rms = row.mean == null ? null : Math.sqrt(row.mean);
+    delete row.mean;
+  }
+  return row;
+}
+function baseline(db, o, pga = percentiles(db, o, 'pga')) {
+  const vectorRms = percentiles(db, o, 'rms_x*rms_x + rms_y*rms_y + rms_z*rms_z', true);
+  return { maxPga: o.maxPga ?? null, frames: pga.frames, pga, vectorRms };
+}
+function stats(db, o, quality) {
+  const r = db.prepare(`SELECT ${aggregates}, COUNT(CASE WHEN pga >= ? THEN 1 END) AS triggeredFrames
+    FROM frames WHERE ${windowSql} AND ${valid}`).get(o.threshold, o.from, o.to);
+  const peak = db.prepare(`SELECT recv_at FROM frames WHERE ${windowSql} AND ${valid} AND pga = ? ORDER BY recv_at LIMIT 1`)
+    .get(o.from, o.to, r.maxPga);
+  const distribution = {};
+  for (const row of db.prepare(`SELECT intensity, COUNT(*) AS n FROM frames WHERE ${windowSql} AND ${valid} GROUP BY intensity`).all(o.from, o.to)) {
+    const key = intensityBucket(row.intensity) ?? 'unknown';
+    distribution[key] = (distribution[key] || 0) + row.n;
+  }
+  return { ...r, peakAt: iso(peak?.recv_at), pga: percentiles(db, o, 'pga'), threshold: o.threshold,
+    intensityDistribution: distribution, estimatedCoveragePct: quality.estimatedCoveragePct };
+}
+function coverage(o, count) {
+  return Math.min(100, 100 * count / Math.ceil((o.to - o.from) / o.frameMs));
+}
+
+// Keyset paging also works on early node:sqlite releases without iterate().
+function* frames(db, o) {
+  const energy = o.method === 'sta_lta' ? ', rms_x*rms_x + rms_y*rms_y + rms_z*rms_z AS energy' : '';
+  const page = db.prepare(`SELECT id, recv_at, ts, frame_id, n, pga, intensity, online, err ${energy}
+    FROM frames WHERE (recv_at, id) > (?, ?) AND recv_at < ? ORDER BY recv_at, id LIMIT 4096`);
+  let time = o.from, id = 0;
+  while (true) {
+    const rows = page.all(time, id, o.to);
+    yield* rows;
+    if (rows.length < 4096) return;
+    ({ recv_at: time, id } = rows.at(-1));
+  }
+}
+
+// Compare mean squared vector acceleration in two trailing windows. A break in
+// the device sequence invalidates both windows, including the warm-up period.
+function energyRatio(short, long) {
+  const ring = new Float64Array(long);
+  let n = 0, sta = 0, lta = 0;
+  return {
+    reset() { n = sta = lta = 0; },
+    push(value) {
+      if (n >= short) sta -= ring[(n - short) % long];
+      if (n >= long) lta -= ring[n % long];
+      ring[n % long] = value;
+      sta += value;
+      lta += value;
+      n++;
+      return n >= long && lta > 0 ? (sta / short) / (lta / long) : 0;
+    },
+  };
+}
+
+function scan(db, o, detect) {
+  const q = {
+    frameMs: o.frameMs, frames: 0, validFrames: 0, samples: 0, offlineFrames: 0, errorFrames: 0,
+    emptyFrames: 0, duplicateFrames: 0, missingIds: 0, idRegressions: 0, missingIdFields: 0,
+    clockRegressions: 0, gapCount: 0, longestIntervalMs: null, gaps: [], firstAt: null, lastAt: null,
+  };
+  const events = [];
+  const detector = detect && o.method === 'sta_lta' ? energyRatio(o.staFrames, o.ltaFrames) : null;
+  let event = null, eventCount = 0;
+  function finish() {
+    if (event && event.triggeredFrames >= o.minFrames) {
+      eventCount++;
+      events.push(event);
+      events.sort((a, b) => b.maxPga - a.maxPga || a.start - b.start);
+      if (events.length > o.limit) events.pop();
+    }
+    event = null;
+  }
+  let prev, first, last, delay = 0, jitter = 0, pairs = 0, elapsed = 0, timedSamples = 0;
+  for (const f of frames(db, o)) {
+    const t = f.recv_at;
+    first ??= t;
+    last = t;
+    q.frames++;
+    if (!f.online) q.offlineFrames++;
+    if (f.err) q.errorFrames++;
+    if (!f.n) q.emptyFrames++;
+    if (f.frame_id == null) q.missingIdFields++;
+    delay += t - f.ts;
+    if (prev) {
+      const dt = t - prev.recv_at;
+      const deviceDt = f.ts - prev.ts;
+      const diff = f.frame_id == null || prev.frame_id == null ? null : f.frame_id - prev.frame_id;
+      if (diff === 0 && deviceDt === 0) { q.duplicateFrames++; continue; }
+      if (diff > 1) q.missingIds += diff - 1;
+      if (diff != null && diff <= 0) q.idRegressions++;
+      if (deviceDt <= 0) q.clockRegressions++;
+      q.longestIntervalMs = Math.max(q.longestIntervalMs ?? 0, dt);
+      if (dt > o.frameMs * 1.5) {
+        q.gapCount++;
+        if (q.gaps.length < 20) q.gaps.push({ from: iso(prev.recv_at), to: iso(t), intervalMs: dt });
+      }
+      if (deviceDt > 0 && deviceDt <= o.frameMs * 1.5 && (diff == null || diff === 1)) {
+        jitter += Math.abs(dt - deviceDt);
+        pairs++;
+        if (prev.online && !prev.err && prev.n) { elapsed += deviceDt; timedSamples += prev.n; }
+      } else if (detect) { finish(); detector?.reset(); }
+    }
+    prev = f;
+    if (!f.online || f.err || !f.n || f.pga == null) {
+      if (detect) { finish(); detector?.reset(); }
+      continue;
+    }
+    q.validFrames++;
+    q.samples += f.n;
+    if (!detect) continue;
+    const ratio = detector?.push(f.energy);
+    if (detector ? ratio < o.ratio : f.pga < o.threshold) continue;
+    if (event && t - event.last > o.frameMs + o.mergeGapMs) finish();
+    event ??= { start: t, triggeredFrames: 0, maxPga: f.pga, peakAt: iso(t), maxIntensity: null };
+    event.last = t;
+    event.triggeredFrames++;
+    if (detector) event.maxRatio = Math.max(event.maxRatio ?? 0, ratio);
+    if (f.pga > event.maxPga) { event.maxPga = f.pga; event.peakAt = iso(t); }
+    if (f.intensity != null && (event.maxIntensity == null || f.intensity > event.maxIntensity)) event.maxIntensity = f.intensity;
+  }
+  finish();
+  q.firstAt = iso(first);
+  q.lastAt = iso(last);
+  q.estimatedCoveragePct = coverage(o, q.validFrames);
+  q.sampleHz = elapsed ? timedSamples * 1000 / elapsed : null;
+  q.meanReceiveMinusDeviceMs = q.frames ? delay / q.frames : null;
+  q.meanAbsJitterMs = pairs ? jitter / pairs : null;
+  const detection = {
+    kind: 'vibration_candidate', method: o.method, frameMs: o.frameMs, mergeGapMs: o.mergeGapMs,
+    ...(detector ? { ratio: o.ratio, staFrames: o.staFrames, ltaFrames: o.ltaFrames } : { threshold: o.threshold }),
+    minFrames: o.minFrames, count: eventCount, truncated: eventCount > events.length,
+    events: events.map(({ start, last, ...e }) => {
+      const end = Math.min(last + o.frameMs, o.to);
+      return { start: iso(start), end: iso(end), durationMs: end - start, ...e };
+    }),
+  };
+  return { quality: q, detection };
+}
+
+function health(db, o, q) {
+  const status = db.prepare(`WITH readings AS (
+    SELECT *, LAG(uptime_s) OVER (ORDER BY ts) AS previous FROM status_log WHERE ts >= ? AND ts < ?
+    ) SELECT COUNT(*) AS rows, MAX(ts) AS lastAt, COUNT(CASE WHEN uptime_s < previous THEN 1 END) AS uptimeDrops,
+      MIN(rssi) AS minRssi, AVG(rssi) AS avgRssi, MIN(heap_free) AS minFreeBytes,
+      MIN(100.0 * heap_free / NULLIF(heap_total,0)) AS minFreePct, AVG(cpu0) AS avgCpu0, AVG(cpu1) AS avgCpu1,
+      MAX(cpu0) AS maxCpu0, MAX(cpu1) AS maxCpu1, MIN(vin) AS minVin, MAX(vin) AS maxVin, AVG(iin) AS avgIin
+      FROM readings`).get(o.from, o.to);
+  status.lastAt = iso(status.lastAt);
+  const warnings = [];
+  if (!status.rows) warnings.push('no_status');
+  if (!q.validFrames) warnings.push('no_valid_frames');
+  if (q.errorFrames || q.offlineFrames) warnings.push('sensor_fault');
+  if (q.gapCount || q.missingIds || q.estimatedCoveragePct < 95) warnings.push('data_gaps');
+  if (q.duplicateFrames || q.idRegressions || q.clockRegressions) warnings.push('sequence_anomaly');
+  if (status.uptimeDrops) warnings.push('possible_restart');
+  if (status.minRssi != null && status.minRssi < -80) warnings.push('weak_wifi');
+  if (status.minFreePct != null && status.minFreePct < 10) warnings.push('low_heap');
+  if (status.maxCpu0 >= 95 || status.maxCpu1 >= 95) warnings.push('high_cpu');
+  const level = !q.frames && !status.rows ? 'unknown' : warnings.length ? 'warning' : 'ok';
+  return { level, warnings, status, quality: q };
+}
+
+export function analyze(db, name, o) {
+  const bounds = { from: iso(o.from), to: iso(o.to) };
+  switch (name) {
+    case 'get_history_stats': return { ...bounds, ...stats(db, o, scan(db, o, false).quality) };
+    case 'get_history_trend': return { ...bounds, ...trend(db, o) };
+    case 'query_status_history': return { ...bounds, ...statusHistory(db, o) };
+    case 'get_noise_baseline': return { ...bounds, ...baseline(db, o) };
+    case 'check_data_quality': return { ...bounds, ...scan(db, o, false).quality };
+    case 'detect_events': return { ...bounds, ...scan(db, o, true).detection };
+    case 'get_health_report': return { ...bounds, ...health(db, o, scan(db, o, false).quality) };
+    case 'get_daily_report': {
+      const { quality, detection } = scan(db, o, true);
+      const summary = stats(db, o, quality);
+      const { quality: _, ...device } = health(db, o, quality);
+      return { ...bounds, date: o.date, utcOffsetMinutes: o.utcOffsetMinutes, summary, quality,
+        health: device, baseline: baseline(db, o, summary.pga), detection };
+    }
+    default: throw new Error('Unknown analysis tool');
+  }
+}
