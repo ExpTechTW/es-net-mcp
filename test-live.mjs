@@ -157,6 +157,35 @@ async function suite() {
     const stats = await callTool(rpc, 'get_db_stats');
     assert.ok(stats.bytes > 0 && stats.walBytes >= 0, 'db stats must report file and WAL size');
 
+    // 8. Device HTTP endpoints: settings read, device list, and a guarded write.
+    const s0 = await callTool(rpc, 'get_device_settings');
+    assert.equal(s0.supported, true, 'the fake device serves /settings');
+    assert.equal(s0.hasOled, true);
+    assert.equal(s0.oledSleep, false);
+    assert.equal(s0.buzz2, 4);
+    assert.equal(s0.oledAwakeS, 0);
+    const devices = await callTool(rpc, 'list_devices');
+    assert.equal(devices.count, 1);
+    assert.equal(devices.self, 'ABCDEF1');
+    assert.deepEqual(devices.devices[0], { id: 'ABCDEF1', model: 'ES-Pro', ip: '192.0.2.7', web: true });
+
+    const badWrite = await callTool(rpc, 'set_device_settings', { buzz1: 5, buzz2: 3 });
+    assert.equal(badWrite.applied, false);
+    assert.match(badWrite.error, /buzz2 must be higher/);
+    const quiet = await callTool(rpc, 'set_device_settings', {});
+    assert.equal(quiet.applied, false);
+    assert.match(quiet.error, /nothing to change/);
+
+    const wrote = await callTool(rpc, 'set_device_settings', { buzz1: 1, buzz2: 6, oledSleep: true });
+    assert.equal(wrote.applied, true, 'write must be accepted by the device');
+    assert.deepEqual(wrote.sent, { oled_sleep: '1', buzz1: '1', buzz2: '6' });
+    assert.equal(wrote.before.buzz2, 4);
+    assert.equal(wrote.after.buzz2, 6);
+    assert.equal(wrote.after.oledSleep, true);
+    const s1 = await callTool(rpc, 'get_device_settings');
+    assert.equal(s1.buzz1, 1);
+    assert.equal(s1.oledSleep, true);
+
     console.log('OK live stream tests');
   } finally {
     worker.stdin.end();
@@ -179,7 +208,25 @@ async function fakeServer(control) {
     for (const send of listeners) send(enc.encode(text));
   });
 
+  // JSON endpoints the device serves next to /events.
+  const settings = { has_oled: true, has_buzzer: true, oled_sleep: false, oled_awake_s: 0, buzz1: 2, buzz2: 4 };
+  const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
+
   globalThis.fetch = async (url, opts = {}) => {
+    const target = new URL(String(url));
+    if (target.pathname === '/settings') {
+      if ((opts.method || 'GET').toUpperCase() === 'POST') {
+        if (!opts.headers || opts.headers['x-es-settings'] !== '1') return json({ error: 'missing X-ES-Settings' }, 403);
+        const form = new URLSearchParams(String(opts.body ?? ''));
+        if (form.has('oled_sleep')) settings.oled_sleep = form.get('oled_sleep') === '1';
+        for (const key of ['buzz1', 'buzz2']) if (form.has(key)) settings[key] = Number(form.get(key));
+        return json(settings);
+      }
+      return json(settings);
+    }
+    if (target.pathname === '/devices') {
+      return json({ self: 'ABCDEF1', owner: 'ABCDEF1', devices: [{ id: 'ABCDEF1', model: 'ES-Pro', ip: '192.0.2.7', web: true }] });
+    }
     const body = new ReadableStream({
       start(controller) {
         const send = (bytes) => { try { controller.enqueue(bytes); } catch { /* already closed */ } };

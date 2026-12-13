@@ -76,7 +76,7 @@ function parseArgs(argv) {
 const CLI = parseArgs(process.argv.slice(2));
 // --help / --version must not touch stdout JSON-RPC stream: print to stderr and exit before connecting.
 if (CLI.help || CLI.h) {
-  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, get_db_stats, get_identity\n`);
+  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
   process.stderr.write(`Analysis: ${ANALYSIS_TOOLS.map(t => t.name).join(', ')}\n`);
   process.stderr.write('--config <file>  JSON settings (CLI > environment > file)\n');
   process.exit(0);
@@ -109,6 +109,64 @@ function displayUrl(u) {
   try { const x = new URL(u); x.hostname = maskIp(x.hostname); return x.toString(); } catch { return u; }
 }
 function displayUrls(list) { return list.map(displayUrl); }
+
+// ---------------- device HTTP endpoints (settings, device list) ----------------
+// The stream URL ends in /events; the same host serves JSON endpoints at the root.
+function deviceHostOf(u) {
+  try { return new URL(u).origin; } catch { return null; }
+}
+const DEVICE_HOSTS = [...new Set(DEVICE_URLS.map(deviceHostOf).filter(Boolean))];
+
+async function deviceRequest(path, { method = "GET", body = null, headers = {}, timeoutMs = 6000 } = {}) {
+  const failures = [];
+  for (const host of DEVICE_HOSTS) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const res = await fetch(host + path, {
+        method, body, headers, cache: "no-store", redirect: "error", signal: ac.signal,
+      });
+      const text = await res.text();
+      return { host, status: res.status, ok: res.ok, text, failures };
+    } catch (e) {
+      failures.push(`${displayUrl(host)}: ${e.name === "AbortError" ? `timeout after ${timeoutMs}ms` : e.message}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { host: null, status: 0, ok: false, text: null, failures };
+}
+
+// Buzz levels are 0-9 (0 = off); the device rejects anything else.
+function settingsLevel(v) {
+  return Number.isInteger(v) && v >= 0 && v <= 9 ? v : null;
+}
+function parseDeviceSettings(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  if (typeof obj.has_oled !== "boolean" || typeof obj.has_buzzer !== "boolean") return null;
+  return {
+    hasOled: obj.has_oled,
+    hasBuzzer: obj.has_buzzer,
+    oledSleep: obj.oled_sleep === true,
+    oledAwakeS: typeof obj.oled_awake_s === "number" && obj.oled_awake_s > 0 ? Math.round(obj.oled_awake_s) : 0,
+    buzz1: settingsLevel(obj.buzz1),
+    buzz2: settingsLevel(obj.buzz2),
+  };
+}
+async function readDeviceSettings(timeoutMs = 6000) {
+  const r = await deviceRequest("/settings", { timeoutMs });
+  if (!r.host) return { error: "device unreachable", failures: r.failures };
+  const host = displayUrl(r.host);
+  if (r.status === 404 || r.status === 405) {
+    return { host, supported: false, status: r.status, error: "this firmware has no /settings endpoint" };
+  }
+  if (!r.ok) return { host, supported: true, status: r.status, error: `device replied ${r.status}: ${(r.text || "").slice(0, 200)}` };
+  let raw;
+  try { raw = JSON.parse(r.text); } catch { return { host, supported: true, status: r.status, error: "device sent malformed JSON" }; }
+  const settings = parseDeviceSettings(raw);
+  if (!settings) return { host, supported: true, status: r.status, error: "device sent unexpected settings shape", raw };
+  return { host, supported: true, status: r.status, settings, fetchedAt: Date.now() };
+}
 
 // ---------------- local history (SQLite via node:sqlite) ----------------
 const DB_ARG = CLI.db ?? process.env.ES_NET_DB ?? config.db ?? null;
@@ -491,6 +549,28 @@ const TOOLS = [
     description: "Latest network/device identifiers recorded by the opt-in identity log (SSID, BSSID, IP, gateway, netmask, DNS, auth/PHY, TX power, disconnect reason, hostname, chipId, model, firmware). Requires the server to be started with --db-identity (or ES_NET_DB_IDENTITY=1); otherwise it explains how to enable it. Values still honour redaction unless --no-redact.",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "get_device_settings",
+    description: "Read the device settings over HTTP (GET /settings): hasOled, hasBuzzer, oledSleep, oledAwakeS (remaining lit seconds, the same quantity as status v6 health.oled.awakeS) and the buzzer alert levels buzz1/buzz2 (0-9, 0 = off). Reports unsupported for firmware without the endpoint.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "list_devices",
+    description: "List the devices this one knows about (GET /devices): self, owner and a devices array of {id, model, ip, web}, the same list the official dashboard shows. Device ids and IPs are masked unless the server runs with --no-redact.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "set_device_settings",
+    description: "CHANGES THE DEVICE. Write OLED sleep and buzzer alert levels (POST /settings with the X-ES-Settings header). Only fields this hardware has are sent, and buzz2 must be higher than buzz1 unless one of them is 0 (off). Returns the settings before and after the write.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        oledSleep: { type: "boolean", description: "true = screen sleeps until shaken (then lit 60s), false = screen stays on" },
+        buzz1: { type: "integer", minimum: 0, maximum: 9, description: "Alert level 1 (3 short beeps), 0 = off" },
+        buzz2: { type: "integer", minimum: 0, maximum: 9, description: "Alert level 2 (5 long beeps), must exceed buzz1 unless 0, 0 = off" },
+      },
+    },
+  },
   ...ANALYSIS_TOOLS,
 ];
 
@@ -669,6 +749,78 @@ async function callTool(name, args) {
       }
       const row = store.latestIdentity();
       return { enabled: true, database: store.path ? dbDisplayPath() : null, latest: row ? maybeRedact(row) : null };
+    }
+    case "get_device_settings": {
+      const r = await readDeviceSettings();
+      if (r.error) return { host: r.host ?? null, supported: r.supported ?? null, error: r.error, failures: r.failures ?? [] };
+      return {
+        host: r.host, supported: r.supported, ...r.settings, fetchedAt: r.fetchedAt,
+        // Same counter the stream carries in STATUS v6; a mismatch means one of them is stale.
+        statusAwakeS: state.status?.health?.oled?.awakeS ?? null,
+      };
+    }
+    case "list_devices": {
+      const r = await deviceRequest("/devices");
+      if (!r.host) return { error: "device unreachable", failures: r.failures };
+      const host = displayUrl(r.host);
+      if (r.status === 404 || r.status === 405) return { host, supported: false, status: r.status, error: "this firmware has no /devices endpoint" };
+      if (!r.ok) return { host, status: r.status, error: `device replied ${r.status}` };
+      let body;
+      try { body = JSON.parse(r.text); } catch { return { host, error: "device sent malformed JSON" }; }
+      const list = Array.isArray(body?.devices) ? body.devices : [];
+      const hideId = (v) => (REDACT_ENABLED && v != null ? maskId(v) : v ?? null);
+      const hideIp = (v) => (REDACT_ENABLED && v != null ? maskIp(v) : v ?? null);
+      return {
+        host, redact: REDACT_ENABLED,
+        self: hideId(body?.self ?? null), owner: hideId(body?.owner ?? null),
+        count: list.length,
+        devices: list.map((d) => ({ id: hideId(d?.id ?? null), model: d?.model ?? null, ip: hideIp(d?.ip ?? null), web: !!d?.web })),
+      };
+    }
+    case "set_device_settings": {
+      const want = {};
+      if (args.oledSleep !== undefined) want.oledSleep = !!args.oledSleep;
+      if (args.buzz1 !== undefined) want.buzz1 = Number(args.buzz1);
+      if (args.buzz2 !== undefined) want.buzz2 = Number(args.buzz2);
+      if (!Object.keys(want).length) {
+        return { applied: false, error: "nothing to change", hint: "pass oledSleep, buzz1 or buzz2" };
+      }
+      const before = await readDeviceSettings(8000);
+      if (before.error) return { applied: false, host: before.host ?? null, error: before.error, failures: before.failures ?? [] };
+      const cur = before.settings;
+      const form = new URLSearchParams();
+      if (want.oledSleep !== undefined) {
+        if (!cur.hasOled) return { applied: false, error: "this device has no OLED", settings: cur };
+        form.set("oled_sleep", want.oledSleep ? "1" : "0");
+      }
+      if (want.buzz1 !== undefined || want.buzz2 !== undefined) {
+        if (!cur.hasBuzzer) return { applied: false, error: "this device has no buzzer", settings: cur };
+        const next1 = want.buzz1 !== undefined ? want.buzz1 : cur.buzz1;
+        const next2 = want.buzz2 !== undefined ? want.buzz2 : cur.buzz2;
+        if (next1 > 0 && next2 > 0 && next2 <= next1) {
+          return { applied: false, error: "buzz2 must be higher than buzz1, or either set to 0 (off)", requested: { buzz1: next1, buzz2: next2 }, settings: cur };
+        }
+        if (want.buzz1 !== undefined) form.set("buzz1", String(want.buzz1));
+        if (want.buzz2 !== undefined) form.set("buzz2", String(want.buzz2));
+      }
+      const r = await deviceRequest("/settings", {
+        method: "POST", body: form.toString(), timeoutMs: 8000,
+        headers: { "content-type": "application/x-www-form-urlencoded", "x-es-settings": "1" },
+      });
+      if (!r.host) return { applied: false, error: "device unreachable", sent: Object.fromEntries(form), failures: r.failures };
+      if (r.status === 503) return { applied: false, status: 503, error: "device is busy, try again later", sent: Object.fromEntries(form) };
+      if (!r.ok) {
+        let msg = (r.text || "").slice(0, 200);
+        try { const j = JSON.parse(r.text); if (typeof j?.error === "string" && j.error) msg = j.error; } catch { /* plain-text body */ }
+        return { applied: false, status: r.status, error: msg || `device replied ${r.status}`, sent: Object.fromEntries(form) };
+      }
+      let after = null;
+      try { after = parseDeviceSettings(JSON.parse(r.text)); } catch { /* the device may answer without a body */ }
+      if (!after) {
+        const check = await readDeviceSettings(4000);
+        after = check.settings ?? null;
+      }
+      return { applied: true, host: displayUrl(r.host), sent: Object.fromEntries(form), before: cur, after };
     }
     default:
       throw new Error(`unknown tool ${name}`);

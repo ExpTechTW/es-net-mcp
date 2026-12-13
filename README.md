@@ -166,9 +166,7 @@ Content-Type: application/x-www-form-urlencoded
 oled_sleep=1&buzz1=2&buzz2=4
 ```
 
-儀表板依硬體能力送出 `oled_sleep` 或 `buzz1`／`buzz2`。`GET /settings` 實機已確認，`POST` 行為來自官方前端程式，未送出寫入請求。
-
-本專案的即時 MCP 工具使用 SSE。
+儀表板依硬體能力送出 `oled_sleep` 或 `buzz1`／`buzz2`。本專案以 [`get_device_settings`](#工具) 讀取、[`set_device_settings`](#工具) 寫入這個端點；寫入前會先讀一次，只送這台硬體有的欄位，並在 `buzz1`、`buzz2` 都大於 0 時要求 `buzz2` 高於 `buzz1`（與官方前端相同的規則）。實機 `ES-Pro`（fw `26w50h`）已驗證 `POST` 會被接受。
 
 `/devices` 回傳範例：
 
@@ -200,6 +198,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 |---|---|
 | `get_device_info` | 裝置資訊（快取，`waitMs` 可等第一幀；MAC/hostname/chipId/bootId/sha 預設遮罩） |
 | `get_device_status` | 最新狀態：heap/CPU/WiFi/RSSI/sensor/time/power/tasks（SSID/BSSID/IP 預設遮罩） |
+| `get_device_settings` | 讀取裝置設定（`GET /settings`）：`hasOled`／`hasBuzzer`、`oledSleep`、`oledAwakeS`（亮屏剩餘秒數，同 status v6 的 `health.oled.awakeS`）與蜂鳴器等級 `buzz1`／`buzz2`（0–9，0 為關閉）。舊韌體沒有此端點時回報 `supported: false` |
+| `list_devices` | 讀取裝置清單（`GET /devices`）：`self`／`owner` 與 `devices[{id,model,ip,web}]`，即官方儀表板的裝置選單來源。裝置 id 與 IP 預設遮罩 |
+| `set_device_settings` | **會改動裝置**：寫入 `oledSleep`／`buzz1`／`buzz2`（`POST /settings`，帶 `X-ES-Settings: 1`）。只送硬體支援的欄位，違反等級規則時直接拒絕並回傳原因，成功時回傳寫入前後的設定 |
 | `get_latest_samples` | 最新一幀 x/y/z + summary（last sample、max \|v\|、intensity bucket） |
 | `get_sample_window` | 近 `windowMs` 聚合：幀數、樣本數、max intensity/a/vector，並以 `windowCoverage` 回報記憶體環能覆蓋多少視窗；可選 `includeSeries` 拉序列 |
 | `stream_samples` | 即時等下 N 幀（地震當下抓波形用）；`includeWaveform` 一併回傳 x/y/z，環滿時仍照樣收到新幀 |
