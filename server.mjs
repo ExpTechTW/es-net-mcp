@@ -8,14 +8,26 @@
 //   node server.mjs --url http://<DEVICE_IP>/events
 //   node server.mjs --url http://<DEVICE_IP>/       # base URL: /events appended
 //   node server.mjs --no-redact                      # disable output redaction (default: on)
+//   node server.mjs --db <FILE>                      # local SQLite history (default: <data dir>/es-net-mcp/data.db)
+//   node server.mjs --no-db                          # disable local persistence
+//   node server.mjs --db-retention-days 7            # prune history older than N days (0 = keep forever)
 // Env:
 //   ES_NET_URL   full/base URL, tried first (same rules as --url)
 //   ES_NET_IP    IP/host[:port] for direct connection, tried before the defaults
 //   ES_PRO_URL   deprecated alias for ES_NET_URL
 //   ES_NET_REDACT  1/true (default) = mask MAC/SSID/IP/hostname/chipId/bootId/sha in tool output; 0/off = raw
-// Zero dependencies: Node >=18 built-ins only (fetch + ReadableStream).
+//   ES_NET_DB    path of the local SQLite file (or "off" to disable)
+//   ES_NET_DB_RETENTION_DAYS  history retention in days (default 7, 0 = keep forever)
+// Zero dependencies: Node >=18 built-ins only (fetch + ReadableStream). Local history needs node:sqlite (Node >=22.5).
+import fs from "node:fs";
 import { decodeFrame, intensityBucket, redact, maskId, maskIp } from "./decode.mjs";
 import { buildDashboard, waveStats as waveStatsLocal, intensityHistory as intensityHistoryLocal, authLabel, phyLabel, reasonLabel, rssiLevel, taskStateLabel, transportLabel } from "./dashboard.mjs";
+import { openStoreSafe, defaultDbPath } from "./db.mjs";
+
+const VERSION = (() => {
+  try { return JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8")).version || "0.0.0"; }
+  catch { return "0.0.0"; }
+})();
 
 const PRIMARY_URL = "http://es-net.local/events";
 const DEFAULT_FALLBACK_IP = process.env.ES_NET_FALLBACK_IP || null; // set via --ip / ES_NET_IP; no hardcoded LAN IP (redacted project)
@@ -48,7 +60,10 @@ function parseArgs(argv) {
     if (key === "--version" || key === "-v") { out.version = true; continue; }
     if (key === "--no-redact") { out.redact = "false"; continue; }
     if (key === "--redact") { out.redact = eq > 0 ? val : "true"; continue; }
-    if (key === "--url" || key === "--ip" || key === "--host") {
+    if (key === "--no-db") { out["no-db"] = true; continue; }
+    if (key === "--db-identity") { out["db-identity"] = true; continue; }
+    if (key === "--no-db-identity") { out["db-identity"] = "false"; continue; }
+    if (key === "--url" || key === "--ip" || key === "--host" || key === "--db" || key === "--db-retention-days") {
       out[key.slice(2)] = val;
       if (eq < 0) i++;
     }
@@ -58,11 +73,11 @@ function parseArgs(argv) {
 const CLI = parseArgs(process.argv.slice(2));
 // --help / --version must not touch stdout JSON-RPC stream: print to stderr and exit before connecting.
 if (CLI.help || CLI.h) {
-  process.stderr.write(`es-net-mcp (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>   Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>          Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact             Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact          Output raw values (env ES_NET_REDACT=0)\n  --help, -h           This help\n  --version, -v        Version\n`);
+  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, get_db_stats, get_identity\n`);
   process.exit(0);
 }
 if (CLI.version || CLI.v) {
-  process.stderr.write("es-net-mcp 1.0.0\n");
+  process.stderr.write(`es-net-mcp ${VERSION}\n`);
   process.exit(0);
 }
 const DEVICE_URLS = (() => {
@@ -87,6 +102,38 @@ function displayUrl(u) {
   try { const x = new URL(u); x.hostname = maskIp(x.hostname); return x.toString(); } catch { return u; }
 }
 function displayUrls(list) { return list.map(displayUrl); }
+
+// ---------------- local history (SQLite via node:sqlite) ----------------
+const DB_ARG = CLI.db ?? process.env.ES_NET_DB ?? null;
+const DB_OFF = !!CLI["no-db"] || /^(off|none|0|false)$/i.test(String(DB_ARG ?? ""));
+const DB_RETENTION_DAYS = (() => {
+  const raw = CLI["db-retention-days"] ?? process.env.ES_NET_DB_RETENTION_DAYS;
+  const n = Number(raw);
+  if (raw == null || raw === "" || !Number.isFinite(n) || n < 0) return 7;
+  return n;
+})();
+const DB_IDENTITY = (() => {
+  const raw = CLI["db-identity"] ?? process.env.ES_NET_DB_IDENTITY;
+  if (raw == null || raw === "") return false;
+  return !/^(0|false|off|no)$/i.test(String(raw));
+})();
+const store = DB_OFF
+  ? { enabled: false, reason: "disabled (--no-db / ES_NET_DB=off)" }
+  : openStoreSafe({
+      dbPath: DB_ARG || defaultDbPath(),
+      retentionDays: DB_RETENTION_DAYS,
+      identity: DB_IDENTITY,
+      log: (m) => process.stderr.write(`[es-net-mcp] ${m}\n`),
+    });
+function storeDisabled() {
+  return { error: "local database disabled", reason: store.reason || "unknown", enabled: false };
+}
+function dbDisplayPath() {
+  const p = store.path || null;
+  if (!p || !REDACT_ENABLED) return p;
+  const home = process.env.USERPROFILE || process.env.HOME;
+  return home && p.toLowerCase().startsWith(home.toLowerCase()) ? `~${p.slice(home.length)}` : p;
+}
 
 // ---------------- SSE client ----------------
 const state = {
@@ -122,14 +169,18 @@ function handleFrame(eventName, id, dataB64) {
     const decoded = decodeFrame(bytes);
     if (decoded.kind === "info") {
       state.info = decoded; state.bootId = decoded.bootId; state.counts.info++;
+      if (store.enabled && store.identity) store.insertIdentity(state.status, decoded);
     } else if (decoded.kind === "status") {
       state.status = decoded; state.statusAt = Date.now(); state.counts.status++;
+      if (store.enabled) store.insertStatus(decoded);
+      if (store.enabled && store.identity) store.insertIdentity(decoded, state.info);
     } else if (decoded.kind === "data") {
       decoded.frameId = id != null ? Number(id) : null;
       decoded.receivedAt = Date.now();
       state.latestData = decoded; state.latestDataAt = decoded.receivedAt; state.counts.data++;
       state.history.push(decoded);
       if (state.history.length > HISTORY_CAP) state.history.splice(0, state.history.length - HISTORY_CAP);
+      if (store.enabled) store.insertFrame(decoded);
     }
   } catch (e) {
     noteError(`decode ${eventName}#${id}`, e);
@@ -314,6 +365,46 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "query_history",
+    description: "Query the local SQLite history (persists across restarts, unlike the in-memory ring): frames in a time range with intensity/PGA/RMS/peak per frame, optionally the raw x/y/z waveform. Requires node:sqlite (Node >=22.5); on older Node the database is disabled and this returns an error explaining why.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        from: { type: "string", description: "Start time: ISO string or epoch ms. Default: no lower bound" },
+        to: { type: "string", description: "End time: ISO string or epoch ms. Default: now" },
+        limit: { type: "number", description: "Max frames to return, default 100, max 5000" },
+        offset: { type: "number", description: "Skip this many matching frames, default 0" },
+        order: { type: "string", enum: ["asc", "desc"], description: "Sort by receive time, default desc (newest first)" },
+        minIntensity: { type: "number", description: "Only frames with intensity >= this value" },
+        includeWaveform: { type: "boolean", description: "Include x/y/z sample arrays (float32 precision), default false" },
+      },
+    },
+  },
+  {
+    name: "export_history",
+    description: "Export stored history to a file: CSV (summary columns) or JSONL (full frame objects, optional waveform). Writes to the given path or a temp file and returns {path, rows, bytes}.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: ["csv", "jsonl"], description: "Output format, default csv" },
+        from: { type: "string", description: "Start time: ISO string or epoch ms" },
+        to: { type: "string", description: "End time: ISO string or epoch ms" },
+        path: { type: "string", description: "Output file path, default <temp>/es-net-history-<ms>.<fmt>" },
+        includeWaveform: { type: "boolean", description: "JSONL only: include x/y/z arrays, default false" },
+      },
+    },
+  },
+  {
+    name: "get_db_stats",
+    description: "Local history database status: engine, file path and size, stored frame count, first/last frame time, status rows, retention days and pending writes. If persistence is unavailable it reports the reason.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "get_identity",
+    description: "Latest network/device identifiers recorded by the opt-in identity log (SSID, BSSID, IP, gateway, netmask, DNS, auth/PHY, TX power, disconnect reason, hostname, chipId, model, firmware). Requires the server to be started with --db-identity (or ES_NET_DB_IDENTITY=1); otherwise it explains how to enable it. Values still honour redaction unless --no-redact.",
+    inputSchema: { type: "object", properties: {} },
+  },
 ];
 
 async function callTool(name, args) {
@@ -402,6 +493,13 @@ async function callTool(name, args) {
         hasInfo: !!state.info,
         hasStatus: !!state.status,
         hasData: !!state.latestData,
+        db: {
+          enabled: !!store.enabled,
+          path: dbDisplayPath(),
+          engine: store.engine || null,
+          reason: store.reason || null,
+          identity: !!DB_IDENTITY,
+        },
       };
     }
     case "get_dashboard": {
@@ -431,6 +529,44 @@ async function callTool(name, args) {
       out.lastError = state.lastError;
       return out;
     }
+    case "query_history": {
+      if (!store.enabled) return storeDisabled();
+      const limit = Math.min(Math.max(Number(args.limit ?? 100) || 100, 1), 5000);
+      const offset = Math.max(Number(args.offset ?? 0) || 0, 0);
+      const order = String(args.order || "desc").toLowerCase() === "asc" ? "asc" : "desc";
+      const frames = store.query({
+        fromMs: args.from, toMs: args.to, limit, offset, order,
+        minIntensity: args.minIntensity, includeWaveform: !!args.includeWaveform,
+      });
+      return {
+        database: dbDisplayPath(),
+        count: frames.length, limit, offset, order,
+        from: args.from || null, to: args.to ?? null,
+        frames,
+      };
+    }
+    case "export_history": {
+      if (!store.enabled) return storeDisabled();
+      const format = String(args.format || "csv").toLowerCase() === "jsonl" ? "jsonl" : "csv";
+      const r = store.export({
+        format, fromMs: args.from, toMs: args.to,
+        outPath: args.path || null, includeWaveform: !!args.includeWaveform,
+      });
+      return { ...r, database: dbDisplayPath() };
+    }
+    case "get_db_stats": {
+      if (!store.enabled) return storeDisabled();
+      const s = store.stats();
+      return { ...s, path: dbDisplayPath(), identity: !!DB_IDENTITY };
+    }
+    case "get_identity": {
+      if (!store.enabled) return storeDisabled();
+      if (!DB_IDENTITY) {
+        return { enabled: false, error: "identity logging disabled", hint: "start with --db-identity or ES_NET_DB_IDENTITY=1 to store SSID/BSSID/IP/MAC/hostname" };
+      }
+      const row = store.latestIdentity();
+      return { enabled: true, database: store.path ? dbDisplayPath() : null, latest: row ? maybeRedact(row) : null };
+    }
     default:
       throw new Error(`unknown tool ${name}`);
   }
@@ -447,7 +583,7 @@ async function handle(msg) {
     return result(id, {
       protocolVersion: (params && params.protocolVersion) || "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "es-net-mcp", version: "1.0.0" },
+      serverInfo: { name: "es-net-mcp", version: VERSION },
     });
   }
   if (method === "notifications/initialized" || method === "ping") {
@@ -493,4 +629,10 @@ process.stdin.on("data", (chunk) => {
 });
 
 process.stderr.write(`[es-net-mcp] starting, redact=${REDACT_ENABLED}, urls=${displayUrls(DEVICE_URLS).join(" -> ")}\n`);
+if (store.enabled) process.stderr.write(`[es-net-mcp] history db: ${dbDisplayPath()} (retention ${DB_RETENTION_DAYS}d)\n`);
+else process.stderr.write(`[es-net-mcp] history db disabled: ${store.reason}\n`);
+const shutdown = () => { try { store.close && store.close(); } catch { /* ignore */ } };
+process.on("exit", shutdown);
+process.on("SIGINT", () => { shutdown(); process.exit(0); });
+process.on("SIGTERM", () => { shutdown(); process.exit(0); });
 connectLoop().catch((e) => noteError("fatal", e));
