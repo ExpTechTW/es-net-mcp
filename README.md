@@ -53,6 +53,56 @@ node server.mjs --no-redact           # 脫敏關（與 ES_NET_REDACT=0 相同�
 ES_NET_REDACT=0 node server.mjs       # 脫敏關
 ```
 
+## 環境變數（完整清單）
+
+所有設定都能用環境變數給，**CLI 旗標優先於環境變數**。共 8 個：
+
+| 環境變數 | 對應旗標 | 預設 | 說明 |
+|---|---|---|---|
+| `ES_NET_URL` | `--url <URL>` | — | 主要 SSE URL；只給 base（`http://<IP>/`）會自動補 `/events` |
+| `ES_PRO_URL` | — | — | `ES_NET_URL` 的舊別名（已棄用，仍相容） |
+| `ES_NET_IP` | `--ip <IP>` | — | 直連裝置 IP／host，排序在 `.local` 之前（Windows 解析不到 mDNS 時用） |
+| `ES_NET_FALLBACK_IP` | — | 無 | `.local` 與主要 URL 都失敗後的最後備援 IP |
+| `ES_NET_REDACT` | `--redact` / `--no-redact` | `true` | 輸出脫敏；`0`/`false`/`off`/`no` 關閉 |
+| `ES_NET_DB` | `--db <FILE>` | 平台預設路徑 | SQLite 歷史檔路徑；設 `off` 等同 `--no-db` |
+| `ES_NET_DB_RETENTION_DAYS` | `--db-retention-days <n>` | `7` | 保留天數；`0` = 永久保留 |
+| `ES_NET_DB_IDENTITY` | `--db-identity` / `--no-db-identity` | 關 | opt-in 身分欄位（SSID/BSSID/IP/gateway/DNS/hostname/chipId…） |
+
+### 連線 URL 的優先順序
+
+1. `--url` → `ES_NET_URL` → `ES_PRO_URL`
+2. `--ip` / `--host` → `ES_NET_IP`
+3. `http://es-net.local/events`（mDNS）
+4. `ES_NET_FALLBACK_IP`
+
+重複的 URL 會自動去重；`get_connection_status` 會回報實際使用的 `activeUrl`。
+
+### 布林值的寫法
+
+`ES_NET_REDACT` 與 `ES_NET_DB_IDENTITY` 都接受：`1` / `true` / `yes` / `on` 視為開；`0` / `false` / `no` / `off` 視為關；空字串等於未設定（用預設）。
+
+### 範例
+
+```bash
+# bash / zsh
+ES_NET_IP=192.168.50.10 ES_NET_DB_RETENTION_DAYS=30 node server.mjs
+ES_NET_REDACT=0 ES_NET_DB_IDENTITY=1 node server.mjs
+ES_NET_DB=off node server.mjs                      # 不落地
+```
+
+```powershell
+# PowerShell
+$env:ES_NET_IP = "192.168.50.10"
+$env:ES_NET_DB_RETENTION_DAYS = 30
+node server.mjs
+
+$env:ES_NET_REDACT = 0
+$env:ES_NET_DB_IDENTITY = 1
+node server.mjs
+```
+
+> `USERPROFILE`（Windows）/ `HOME`（macOS、Linux）只用來推算預設資料庫路徑，不是本專案的設定項。
+
 ## 協定摘要（官方儀表板 JS 移植）
 
 `GET /events` 回 `text/event-stream`，三種事件：
