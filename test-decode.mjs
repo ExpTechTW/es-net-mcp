@@ -24,7 +24,9 @@ class W {
 }
 
 let failures = 0;
+let checksRun = 0;
 function check(name, cond, detail) {
+  checksRun++;
   if (cond) return;
   failures++;
   console.log(`FAIL ${name}`, detail ?? "");
@@ -42,6 +44,160 @@ console.log("info ", JSON.stringify(redact(info)).slice(0, 300));
 check("info.model", info.model === "ES-Net");
 check("info.sampleHz", info.sampleHz === 50);
 check("info.redacted.mac", redact(info).mac === "00:70:**:**:**:D0");
+
+// ---- STATUS v5: v4 health block + v5 per-task stackSize must parse ----
+const s5 = new W();
+s5.u8(0x31).u8(5).varint(3601).u48le(1797061388052)
+  .varint(93092).varint(65256).varint(90100).varint(226492)
+  .u8(20).u8(28);                       // cpu 10 / 14
+s5.u8(1).u8((-35) & 0xff).u8(5)
+  .raw([0x3c, 0x7c, 0x3f, 0x53, 0x91, 0x82]).raw([192, 168, 50, 10]).str("TESTSSID");
+s5.u8(1 | 4).varint(0).varint(0).varint(0).varint(0);
+s5.u8(2 | 4).varint(65).varint(0).varint(1086).varint(1086);
+s5.varint(0).u8(1).u8(0).u8(5).u8(60);
+s5.u8(3).varint(116).svar(-4100);
+s5.varint(4741).varint(0);
+s5.varint(122020).varint(361).varint(15);          // v2 heapDetail
+s5.raw([192, 168, 50, 1]).raw([255, 255, 255, 0]).raw([1, 1, 1, 1]);
+s5.u8(4).u8(3).u8(78);
+s5.varint(0).u8(0);
+s5.u8(1 | 2).svar(134).svar(4).svar(10164);        // v3 level
+// v4 health: bit0 temp, bit1 OLED, bit2 OLED running, bit3 OLED lit
+s5.u8(1 | 2 | 4 | 8).svar(4120).varint(5000).varint(3).varint(0)
+  .varint(1).varint(2).varint(0);
+// tasks (stackSize is NOT in the loop; it is appended after the whole list in v5)
+s5.u8(2);
+s5.str("MainSystem").u8(1).u8(5).varint(1500).u8(1);
+s5.str("IDLE0").u8(0).u8(0).varint(900).u8(0);
+s5.varint(2560).varint(0);                          // v5 stackSize, 0 -> null
+const st5 = decodeFrame(s5.finish());
+check("v5.version", st5.version === 5, st5.version);
+check("v5.health.tempC", Math.abs(st5.health?.tempC - 41.2) < 1e-6, st5.health);
+check("v5.health.sampleHz", st5.health?.sampleHz === 50, st5.health);
+check("v5.health.missed", st5.health?.missed === 3, st5.health);
+check("v5.health.oled.running", st5.health?.oled?.running === true);
+check("v5.health.oled.lit", st5.health?.oled?.lit === true, st5.health?.oled);
+check("v5.health.oled.counters", st5.health?.oled?.busClears === 1 && st5.health?.oled?.initFails === 2 && st5.health?.oled?.txErrors === 0, st5.health?.oled);
+check("v5.task.stackSize", st5.tasks[0].stackSize === 2560, st5.tasks[0]);
+check("v5.task.stackSize.zeroIsNull", st5.tasks[1].stackSize === null, st5.tasks[1]);
+check("v5.net.stillAfterHealth", st5.net?.gateway === "192.168.50.1", st5.net);
+check("v5.level.stillAfterHealth", st5.level?.leveled === true);
+const red5 = redact(st5);
+check("redact.v5.net.gateway", red5.net.gateway === "192.168.x.x", red5.net.gateway);
+
+// ---- STATUS v6: OLED awake seconds, the last field before the CRC ----
+const s6 = new W();
+s6.u8(0x31).u8(6).varint(3601).u48le(1797061388052)
+  .varint(93092).varint(65256).varint(90100).varint(226492)
+  .u8(20).u8(28);
+s6.u8(1).u8((-35) & 0xff).u8(5)
+  .raw([0x3c, 0x7c, 0x3f, 0x53, 0x91, 0x82]).raw([192, 168, 50, 10]).str("TESTSSID");
+s6.u8(1 | 4).varint(0).varint(0).varint(0).varint(0);
+s6.u8(2 | 4).varint(65).varint(0).varint(1086).varint(1086);
+s6.varint(0).u8(1).u8(0).u8(5).u8(60);
+s6.u8(3).varint(116).svar(-4100);
+s6.varint(4741).varint(0);
+s6.varint(122020).varint(361).varint(15);
+s6.raw([192, 168, 50, 1]).raw([255, 255, 255, 0]).raw([1, 1, 1, 1]);
+s6.u8(4).u8(3).u8(78);
+s6.varint(0).u8(0);
+s6.u8(1 | 2).svar(134).svar(4).svar(10164);
+s6.u8(1 | 2 | 4 | 8).svar(4120).varint(5000).varint(3).varint(0)
+  .varint(1).varint(2).varint(0);
+s6.u8(2);
+s6.str("MainSystem").u8(1).u8(5).varint(1500).u8(1);
+s6.str("IDLE0").u8(0).u8(0).varint(900).u8(0);
+s6.varint(2560).varint(0);            // v5 stackSize list
+s6.varint(1234);                      // v6 awakeS = 123.4 s
+const st6 = decodeFrame(s6.finish());
+check("v6.version", st6.version === 6, st6.version);
+check("v6.oled.awakeS", Math.abs(st6.health?.oled?.awakeS - 123.4) < 1e-6, st6.health?.oled);
+check("v6.stackSize.stillRead", st6.tasks[0].stackSize === 2560, st6.tasks[0]);
+check("v6.v5FieldsIntact", st6.level?.leveled === true && st6.net?.gateway === "192.168.50.1");
+check("v6.health.tempC", Math.abs(st6.health?.tempC - 41.2) < 1e-6);
+
+// v6 on a device WITHOUT an OLED must still consume the awakeS varint: if the
+// read were skipped the frame would end early and fail the trailing-byte check.
+const s6b = new W();
+s6b.u8(0x31).u8(6).varint(3601).u48le(1797061388052)
+  .varint(93092).varint(65256).varint(90100).varint(226492)
+  .u8(20).u8(28);
+s6b.u8(1).u8((-35) & 0xff).u8(5)
+  .raw([0x3c, 0x7c, 0x3f, 0x53, 0x91, 0x82]).raw([192, 168, 50, 10]).str("TESTSSID");
+s6b.u8(1 | 4).varint(0).varint(0).varint(0).varint(0);
+s6b.u8(2 | 4).varint(65).varint(0).varint(1086).varint(1086);
+s6b.varint(0).u8(1).u8(0).u8(5).u8(60);
+s6b.u8(3).varint(116).svar(-4100);
+s6b.varint(4741).varint(0);
+s6b.varint(122020).varint(361).varint(15);
+s6b.raw([192, 168, 50, 1]).raw([255, 255, 255, 0]).raw([1, 1, 1, 1]);
+s6b.u8(4).u8(3).u8(78);
+s6b.varint(0).u8(0);
+s6b.u8(1 | 2).svar(134).svar(4).svar(10164);
+s6b.u8(1).svar(4120).varint(5000).varint(3).varint(0);   // bit1 clear => no OLED block
+s6b.u8(1);
+s6b.str("MainSystem").u8(1).u8(5).varint(1500).u8(1);
+s6b.varint(2560);
+s6b.varint(1234);                     // still present on the wire
+const st6b = decodeFrame(s6b.finish());
+check("v6b.noOled.block", st6b.health?.oled === null, st6b.health);
+check("v6b.noOled.awakeSConsumed", st6b.tasks.length === 1 && st6b.tasks[0].stackSize === 2560);
+check("v6b.noOled.tempStillRead", Math.abs(st6b.health?.tempC - 41.2) < 1e-6);
+
+// ---- INFO v4: appended crash record ----
+const i4 = new W();
+i4.u8(0x32).u8(4).u32le(0xabcdef01)
+  .str("ES-Pro").str("26w50f").str("2.0").str("ESP32-test")
+  .varint(301).u8(2).varint(240).varint(4096)
+  .raw([0x00, 0x70, 0x07, 0x26, 0x86, 0xd0])
+  .str("TESTID123").u8(1).str("5.5.2.260116").u8(50).str("es-testhost");
+i4.str("2026-12-13 14:30:09").str("")
+  .raw([0x15, 0x44, 0x1d, 0x86])
+  .u8(50).varint(0);
+i4.raw([0x06, 0x83, 0x15]).u8(2).u8(80);              // flash jedec/mode/mhz
+i4.varint(794768).u8(1);                              // appSize, 1 partition
+i4.str("nvs").u8(1).u8(2).varint(36864).varint(20480).u8(0);
+i4.u8(1);                                             // otaState
+i4.u8(0);                                             // no otherApp
+i4.varint(100).varint(200).varint(300).varint(2);     // nvs
+i4.varint(0);                                         // coredumpSize
+i4.varint(1000).varint(2000).varint(300).varint(400).varint(500).varint(600);
+i4.u8(1)                                              // v4: crash present
+  .str("loopTask").u32le(0x40095fa5).u8(0).u32le(0)
+  .raw([0xac, 0x45, 0xa8, 0x26]).str("assert failed: udp_remove")
+  .u8(2).u32le(0x40095fa5).u32le(0x40095f6d);
+const info4 = decodeFrame(i4.finish());
+check("i4.version", info4.version === 4, info4.version);
+check("i4.crash.task", info4.detail.crash?.task === "loopTask", info4.detail.crash);
+check("i4.crash.reason", info4.detail.crash?.reason.includes("udp_remove"));
+check("i4.crash.pc", info4.detail.crash?.pc === 0x40095fa5);
+check("i4.crash.backtrace", info4.detail.crash?.backtrace.length === 2, info4.detail.crash?.backtrace);
+check("i4.crash.truncated", info4.detail.crash?.truncated === false);
+check("i4.ram.unaffected", info4.detail.ram.iramCap === 600, info4.detail.ram);
+const red4 = redact(info4);
+check("redact.i4.crash.elfSha", red4.detail.crash.elfSha === "ac***26", red4.detail.crash.elfSha);
+check("redact.i4.detail.elfSha", red4.detail.elfSha === "15***86", red4.detail.elfSha);
+check("redact.i4.crash.reason.kept", red4.detail.crash.reason.includes("udp_remove"));
+
+// A v4 frame whose crash flag bit0 is clear carries no crash record at all.
+const i4b = new W();
+i4b.u8(0x32).u8(4).u32le(0xabcdef01)
+  .str("ES-Pro").str("26w50f").str("2.0").str("ESP32-test")
+  .varint(301).u8(2).varint(240).varint(4096)
+  .raw([0x00, 0x70, 0x07, 0x26, 0x86, 0xd0])
+  .str("TESTID123").u8(1).str("5.5.2.260116").u8(50).str("es-testhost");
+i4b.str("2026-12-13 14:30:09").str("")
+  .raw([0x15, 0x44, 0x1d, 0x86]).u8(50).varint(0);
+i4b.raw([0x06, 0x83, 0x15]).u8(2).u8(80);
+i4b.varint(794768).u8(1);
+i4b.str("nvs").u8(1).u8(2).varint(36864).varint(20480).u8(0);
+i4b.u8(1).u8(0);
+i4b.varint(100).varint(200).varint(300).varint(2);
+i4b.varint(0);
+i4b.varint(1000).varint(2000).varint(300).varint(400).varint(500).varint(600);
+i4b.u8(0);                                            // no crash
+const info4b = decodeFrame(i4b.finish());
+check("i4b.crash.absent", info4b.detail.crash === null, info4b.detail.crash);
 
 // ---- STATUS v1 ----
 const sw = new W();
@@ -93,6 +249,8 @@ check("v3.net.txPowerDbm", st3.net?.txPowerDbm === 19.5);
 check("v3.level.leveled", st3.level?.leveled === true);
 check("v3.level.gravity", Math.abs(st3.level.gravity[2] - 1.0164) < 1e-6, st3.level.gravity);
 check("v3.time.driftPpm", Math.abs(st3.time.driftPpm - -41) < 1e-6, st3.time);
+// a v3 frame must not acquire the v4/v5 blocks
+check("v3.noHealth", st3.health === null, st3.health);
 
 // ---- dashboard derived indicators ----
 check("rssi 極佳", rssiLevel(-35).label === "極佳");
@@ -141,4 +299,4 @@ if (failures) {
   console.log(`\n${failures} check(s) failed`);
   process.exit(1);
 }
-console.log("OK");
+console.log(`OK (${checksRun} checks)`);

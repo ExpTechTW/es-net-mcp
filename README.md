@@ -112,11 +112,87 @@ node server.mjs
 
 | event | 首 byte | 內容 |
 |---|---|---|
-| `info` | `0x32` `'2'` | 裝置資訊：model / fw / chip / MAC / hostname / partitions / RAM / NVS / flash |
-| `status` | `0x31` `'1'` | 狀態：uptime / heap / CPU / WiFi / servers / sensor / time / power / FreeRTOS tasks；v2 加 heapDetail + net，v3 再加 gravity 向量與 leveled 旗標 |
+| `info` | `0x32` `'2'` | 裝置資訊：model / fw / chip / MAC / hostname / partitions / RAM / NVS / flash；v4 再加 `detail.crash`（最後一次 panic/assert：task / pc / cause / vaddr / elfSha / reason / backtrace / truncated） |
+| `status` | `0x31` `'1'` | 狀態：uptime / heap / CPU / WiFi / servers / sensor / time / power / FreeRTOS tasks；v2 加 heapDetail + net，v3 再加 gravity 向量與 leveled 旗標，v4 再加 `health`（tempC / sampleHz / missed / i2cErrors / `oled{running,lit,awakeS,busClears,initFails,txErrors}`），v5 再為每個 task 補上 `stackSize`，v6 最後補上 OLED 清醒秒數 `oled.awakeS` |
 | (預設 `message`, 帶 `id:`) | `0x30` `'0'` | 加速度資料：Exp-Golomb bitstream，x/y/z 三軸，值 = int / 100，尾端可選 `intensity` (i8/10) 與 `a`/PGA (u24/1000) |
 
+版本上限為 `info` 1–4、`status` 1–6。2026-12-13 的 ES-Pro 實機先送出 STATUS v5，稍後開始送出 v6。2026-12-14 再驗證韌體 `26w50h` 與[官方儀表板](https://es-dashboard.exptech.dev/assets/index-CMmxBiJd.js)，實機送出 INFO v4、STATUS v6 和 DATA。
+
+`status` v4 的 `health` 與 v5/v6 的追加欄位位置很關鍵：
+
+- `health` 夾在 `level` 與 task 列表**之間**
+- v5 的 `stackSize` 是整份 task 列表**之後**才逐項依序讀取（不是每個 task 內跟著讀）
+- v6 的 `awakeS` 是 v5 那串之後的**最後一個欄位**（CRC 之前），而且**一律要讀掉**——沒有 OLED 的裝置仍會送這些位元組，只是不寫進 `health.oled`；漏讀會讓整幀位移並在尾端長度檢查失敗
+
+順序錯了整幀就會位移，這也是 [`test-decode.mjs`](./test-decode.mjs) 除了正常路徑外還特地測「v6 但沒有 OLED」的原因。
+
 每幀：`data:` 為 base64，解開後尾 2 bytes 是 CRC-16 (poly 0x1021，init 0xFFFF)。Payload 用 LEB128 varint / zigzag `svar` / 長度前綴字串。解碼器見 [`decode.mjs`](./decode.mjs)（含 `redact()`）。
+
+### 裝置的其他 HTTP 端點
+
+ES-Pro 韌體 `26w50h` 實測端點：
+
+| 路徑 | 回應 |
+|---|---|
+| `/` | 入口頁，載入官方的 `device.js` 儀表板，並用 `meta[name="esnet-device"]` 標記目前是裝置頁面 |
+| `/events` | SSE 串流（上表三種幀），支援續傳，見下一節 |
+| `/settings` | `GET` 回傳 OLED 與蜂鳴器設定。官方儀表板另使用 `POST` 儲存設定 |
+| `/devices` | `GET` 回傳 `self`、`owner` 和 `devices`，供儀表板的裝置選單使用 |
+
+兩個 JSON 端點皆帶 `Cache-Control: no-store` 與 `Access-Control-Allow-Origin: *`。`/events` 實測可同時建立至少三條連線。官方儀表板收到 HTTP 503 時會提示關閉其他分頁。
+
+`/settings` 目前回傳（實機 `ES-Pro`）：
+
+```json
+{"has_oled":true,"has_buzzer":true,"oled_sleep":false,"oled_awake_s":0,"buzz1":2,"buzz2":4}
+```
+
+`oled_awake_s` 與 status v6 的 `health.oled.awakeS` 都表示 OLED 清醒剩餘秒數。儀表板優先使用串流提供的值。
+
+欄位語意（取自官方儀表板設定頁文案）：
+
+- `has_oled`／`has_buzzer`：這台硬體有沒有螢幕／蜂鳴器
+- `oled_sleep`：啟用後，偵測到晃動時亮屏 60 秒，再次晃動會重新計時。開機或剛啟用休眠時也會先亮 60 秒
+- `oled_awake_s`：目前這次亮屏的剩餘秒數（休眠關閉時為 0）
+- `buzz1`／`buzz2`：警報震度等級，狀態一響 3 聲短音、狀態二響 5 聲長音；兩個都開時狀態二必須高於狀態一，設 0 等於關閉
+
+官方儀表板的「儲存」按鈕送出以下請求：
+
+```
+POST /settings
+X-ES-Settings: 1
+Content-Type: application/x-www-form-urlencoded
+
+oled_sleep=1&buzz1=2&buzz2=4
+```
+
+儀表板依硬體能力送出 `oled_sleep` 或 `buzz1`／`buzz2`。`GET /settings` 實機已確認，`POST` 行為來自官方前端程式，未送出寫入請求。
+
+本專案的即時 MCP 工具使用 SSE。
+
+`/devices` 回傳範例：
+
+```json
+{"self":"123ABCD","owner":"123ABCD","devices":[{"id":"123ABCD","model":"ES-Pro","ip":"192.0.2.10","web":true}]}
+```
+
+官方儀表板讀取 `devices` 陣列，每筆包含 `id`、`model`、`ip` 和 `web`。`id` 為 7 碼十六進位，可組成主機名 `es-<id>.local`。實測清單有一筆，`self` 與 `owner` 都指向該裝置。
+
+### SSE 續傳
+
+`id:` 是十進位遞增序號。下列為串流開頭的兩行註解範例：
+
+```
+: boot 0123abcd
+: replay -
+```
+
+- `: boot <bootId>`：開機識別碼。換了 boot id 就代表裝置重開過，續傳狀態要重置
+- `: replay <from>-<to>`：這台裝置手上有的缺漏區間；`-` 表示沒有缺漏。帶 `?last=<id>` 連線時，裝置會先補送缺漏的幀再繼續
+
+實測 `?last=14498` 回傳 `: replay 14499-14502`，補送這四幀後銜接即時資料。官方 client 據此統計補回、遺漏、重複及解碼失敗的幀。
+
+[`server.mjs`](./server.mjs) 目前跳過 SSE 註解，重連後以最近 512 筆資料去重。主動續傳需要在重連時帶上 `?last=`。
 
 ## 工具
 
@@ -259,7 +335,7 @@ npx（已發佈）或在地 `--prefix`，見 [`mcp-config.json`](./mcp-config.js
 
 - [`server.mjs`](./server.mjs) — MCP JSON-RPC over stdio + SSE 客戶端（mDNS 主要 / IP 備援、預設脫敏、`bin` 進入點、history ring buffer 2000 幀）
 - [`package.json`](./package.json) — `bin` + `files` 白名單，`npx -y es-net-mcp` 與安裝指令皆由此設定
-- [`decode.mjs`](./decode.mjs) — info/status/data 二進位封包解碼器（含 CRC、Exp-Golomb、`redact()`；status v1/v2/v3）
+- [`decode.mjs`](./decode.mjs) — info/status/data 二進位封包解碼器（含 CRC、Exp-Golomb、`redact()`；info v1–v4、status v1–v6）
 - [`dashboard.mjs`](./dashboard.mjs) — 官網儀表板指標：RSSI 等級、傾斜角、auth/PHY/斷線原因標籤、RMS/峰值、震度歷史、串流統計
 - [`db.mjs`](./db.mjs) — 本地 SQLite 歷史（`node:sqlite`）：建表/批次寫入/查詢/匯出/保留期清理，模組缺失時自動降級為停用
 - [`analysis.mjs`](./analysis.mjs) 與 [`analysis-worker.mjs`](./analysis-worker.mjs) — 歷史分析工具定義、查詢、振動偵測與背景執行
@@ -268,5 +344,5 @@ npx（已發佈）或在地 `--prefix`，見 [`mcp-config.json`](./mcp-config.js
 - [`test-config.mjs`](./test-config.mjs) — 設定檔鍵值/型別/範圍與 `validateArgs` 的通過及錯誤案例
 - [`test-analysis.mjs`](./test-analysis.mjs) — 合成歷史資料、分析結果、時間邊界及 MCP JSON-RPC 測試
 - [`test-live.mjs`](./test-live.mjs) — 以假 SSE 裝置驅動真實 server：環滿仍可串流、重播去重、停滯重連、SQLite 補回與串流匯出
-- [`test-decode.mjs`](./test-decode.mjs) — 離線合成樣本驗證解碼器（含 v3）+ 儀表板指標 + 脫敏（樣本為合成資料，非實機擷取）
+- [`test-decode.mjs`](./test-decode.mjs) — 離線合成樣本驗證解碼器（含 v3 細項、v4 health/crash、v5 stackSize）+ 儀表板指標 + 脫敏（樣本為合成資料，非實機擷取）
 - [`test-db.mjs`](./test-db.mjs) — 資料庫測試：寫入/查詢/篩選/波形還原/匯出/重開後仍在

@@ -124,7 +124,7 @@ export function decodeStatus(bytes) {
   if (!checkCrc(bytes)) throw new Error("CRC mismatch (status)");
   const r = new Reader(bytes, 1);
   const ver = r.u8();
-  if (ver !== 1 && ver !== 2 && ver !== 3) throw new Error(`STATUS bad version ${ver}`);
+  if (ver < 1 || ver > 6) throw new Error(`STATUS bad version ${ver}`);
   const uptimeS = r.varint();
   const unixMs = r.u48();
   const heap = { free: r.varint(), min: r.varint(), largest: r.varint(), total: r.varint() };
@@ -162,6 +162,22 @@ export function decodeStatus(bytes) {
     const gravity = p & 1 ? [r.svar() / 1e4, r.svar() / 1e4, r.svar() / 1e4] : null;
     level = { gravity, leveled: !!(p & 2) };
   }
+  // v4: device health, carried between the level block and the task list.
+  //   bit0 = temperature present (svar/100 °C), bit1 = OLED block present,
+  //   bit2 = OLED running, bit3 = OLED panel lit (all three read only when
+  //   bit1 is set; they are flags, so they add no bytes to the frame).
+  //   awakeS is filled in by the v6 tail, hence the null placeholder.
+  let health = null;
+  if (ver >= 4) {
+    const p = r.u8();
+    health = {
+      tempC: p & 1 ? r.svar() / 100 : null,
+      sampleHz: r.varint() / 100,
+      missed: r.varint(),
+      i2cErrors: r.varint(),
+      oled: p & 2 ? { running: !!(p & 4), lit: !!(p & 8), awakeS: null, busClears: r.varint(), initFails: r.varint(), txErrors: r.varint() } : null,
+    };
+  }
   const tasks = [];
   for (let n = r.u8(); n > 0; n--) {
     const name = r.str();
@@ -169,7 +185,18 @@ export function decodeStatus(bytes) {
     const prio = r.u8();
     const stackFree = r.varint();
     const cpuPct = r.u8();
-    tasks.push({ name, core: (stateByte & 3) === 2 ? null : stateByte & 3, state: (stateByte >> 2) & 7, prio, stackFree, cpuPct: cpuPct / 2 });
+    tasks.push({ name, core: (stateByte & 3) === 2 ? null : stateByte & 3, state: (stateByte >> 2) & 7, prio, stackFree, stackSize: null, cpuPct: cpuPct / 2 });
+  }
+  // v5: peak stack extent per task, appended after the whole task list (so it
+  // cannot be read inside the loop above). 0 means "unknown" -> null.
+  if (ver >= 5) for (const t of tasks) t.stackSize = r.varint() || null;
+  // v6: OLED awake time in seconds (varint/10), the last field before the CRC.
+  // It is ALWAYS consumed at v6; it is only kept when the frame carried an OLED
+  // block. A device without an OLED still spends these bytes, so skipping the
+  // read would misalign the frame.
+  if (ver >= 6) {
+    const awakeS = r.varint() / 10;
+    if (health?.oled) health.oled.awakeS = awakeS;
   }
   if (r.off !== bytes.length - 2) throw new Error(`STATUS trailing bytes off=${r.off} len=${bytes.length}`);
   return {
@@ -177,7 +204,7 @@ export function decodeStatus(bytes) {
     uptimeS, unixMs,
     unixIso: new Date(unixMs).toISOString(),
     heap, cpu, wifi, servers, wsDropped, sseClients, usbV3, sensor, time, power,
-    heapDetail, net, level, tasks,
+    heapDetail, net, level, health, tasks,
   };
 }
 
@@ -190,7 +217,7 @@ function partLabel(p) {
   return `0x${p.type.toString(16)} / 0x${p.subtype.toString(16)}`;
 }
 
-function readInfoDetail(r) {
+function readInfoDetail(r, ver) {
   const build = r.str(), arduino = r.str();
   const sha4 = () => Array.from(r.raw(4), (b) => b.toString(16).padStart(2, "0")).join("");
   const elfSha = sha4();
@@ -210,7 +237,22 @@ function readInfoDetail(r) {
   const nvs = { used: r.varint(), free: r.varint(), total: r.varint(), namespaces: r.varint() };
   const coredumpSize = r.varint();
   const ram = { dramUsed: r.varint(), dramCap: r.varint(), data: r.varint(), bss: r.varint(), iramUsed: r.varint(), iramCap: r.varint() };
-  return { build, arduino, elfSha, features, psramKb, flash, appSize, partitions, otaState, otherApp, nvs, coredumpSize, ram };
+  // v4: the most recent panic/assert record, appended after the RAM block.
+  //   bit0 = a crash record is present, bit1 = its backtrace was truncated.
+  let crash = null;
+  if (ver >= 4) {
+    const p = r.u8();
+    if (p & 1) {
+      const task = r.str();
+      const pc = r.u32(), cause = r.u8(), vaddr = r.u32();
+      const crashSha = sha4();
+      const reason = r.str();
+      const backtrace = [];
+      for (let n = r.u8(); n > 0; n--) backtrace.push(r.u32());
+      crash = { task, pc, cause, vaddr, elfSha: crashSha, reason, backtrace, truncated: !!(p & 2) };
+    }
+  }
+  return { build, arduino, elfSha, features, psramKb, flash, appSize, partitions, otaState, otherApp, nvs, coredumpSize, ram, crash };
 }
 
 // ---- INFO frame ---- //
@@ -218,7 +260,7 @@ export function decodeInfo(bytes) {
   if (!checkCrc(bytes)) throw new Error("CRC mismatch (info)");
   const r = new Reader(bytes, 1);
   const ver = r.u8();
-  if (ver < 1 || ver > 3) throw new Error(`INFO bad version ${ver}`);
+  if (ver < 1 || ver > 4) throw new Error(`INFO bad version ${ver}`);
   const bootId = r.u32().toString(16).padStart(8, "0");
   const model = r.str(), fw = r.str(), hw = r.str(), chip = r.str();
   const chipRevRaw = r.varint();
@@ -231,7 +273,7 @@ export function decodeInfo(bytes) {
   const idf = r.str();
   const sampleHz = r.u8();
   const hostname = ver >= 2 ? r.str() : null;
-  const detail = ver >= 3 ? readInfoDetail(r) : null;
+  const detail = ver >= 3 ? readInfoDetail(r, ver) : null;
   if (r.off !== bytes.length - 2) throw new Error(`INFO trailing bytes off=${r.off} len=${bytes.length}`);
   return {
     kind: "info", version: ver, bootId, model, fw, hw, chip,
@@ -289,6 +331,11 @@ export function redact(obj) {
     c.detail = redact(c.detail);
     if (c.detail.otherApp && typeof c.detail.otherApp === "object") {
       c.detail.otherApp = { ...c.detail.otherApp, elfSha: maskId(c.detail.otherApp.elfSha) };
+    }
+    // v4 crash record: mask the failing image hash like other elf hashes. The
+    // assert text, PC and backtrace are kept: they describe the fault, not the user.
+    if (c.detail.crash && typeof c.detail.crash === "object") {
+      c.detail.crash = { ...c.detail.crash, elfSha: maskId(c.detail.crash.elfSha) };
     }
   }
   if (c.wifi && typeof c.wifi === "object") c.wifi = redact(c.wifi);
