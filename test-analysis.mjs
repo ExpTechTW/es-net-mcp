@@ -8,7 +8,7 @@ import { ANALYSIS_TOOLS, analysisOptions } from './analysis.mjs';
 
 const names = ['get_history_stats', 'get_history_trend', 'query_status_history', 'check_data_quality',
   'get_health_report', 'get_noise_baseline', 'detect_events', 'get_spectrum', 'get_band_energy',
-  'get_event_detail', 'get_event_comparison', 'get_daily_report'];
+  'get_event_detail', 'get_event_comparison', 'get_storage_forecast', 'get_sensor_uptime_analysis', 'get_daily_report'];
 const date = '2025-01-01';
 const start = Date.parse(`${date}T00:00:00+08:00`);
 const range = { from: start, to: start + 120000 };
@@ -50,7 +50,7 @@ async function exerciseServer(file) {
       server.stdin.write(requests.map((r, id) => JSON.stringify({ jsonrpc: '2.0', id, ...r })).join('\n') + '\n');
     });
     const tools = replies.get(0).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 23);
+    assert.equal(new Set(tools).size, 25);
     for (const [i, name] of names.entries()) {
       assert.ok(tools.includes(name));
       const result = replies.get(i + 1);
@@ -63,8 +63,13 @@ async function exerciseServer(file) {
     }
     if (file) {
       assert.equal(replies.get(3).structuredContent.count, 2); // query_status_history, [start, start + 120s)
-      assert.equal(replies.get(12).structuredContent.detection.count, 3); // get_daily_report, full local day
-      assert.equal(replies.get(13).isError, true);
+      // The file path must survive the worker boundary or disk figures vanish.
+      const forecast = replies.get(12).structuredContent;
+      assert.ok(forecast.dbBytes > 0);
+      assert.ok(forecast.disk && forecast.disk.freeBytes > 0, JSON.stringify(forecast.disk));
+      assert.equal(forecast.frames, 10);
+      assert.equal(replies.get(14).structuredContent.detection.count, 3); // get_daily_report, full local day
+      assert.equal(replies.get(15).isError, true);
     }
   } finally { clearTimeout(timer); await server.terminate(); }
 }
@@ -137,6 +142,23 @@ async function testHistory(file) {
     assert.equal(daily.summary.maxPga, 99);
     assert.equal(daily.detection.count, 3);
     assert.equal(daily.health.status.rows, 2);
+
+    // Two status minutes inside a two minute range, with one uptime reset.
+    const uptime = await call('get_sensor_uptime_analysis');
+    assert.equal(uptime.expectedMinutes, 2);
+    assert.equal(uptime.statusMinutes, 2);
+    assert.equal(uptime.statusCoveragePct, 100);
+    assert.equal(uptime.validFrameMinutes, 2);
+    assert.equal(uptime.frameCoveragePct, 100);
+    assert.equal(uptime.downMinutes, 0);
+    assert.equal(uptime.restartCount, 1);
+    assert.deepEqual(uptime.restarts[0], { at: new Date(start + 60000).toISOString(), fromS: 400, toS: 10 });
+    assert.equal(uptime.meanUptimeS, 205);
+    assert.equal(uptime.maxUptimeS, 400);
+    assert.equal(uptime.outageCount, 0);
+    assert.equal(uptime.longestOutageMs, 0);
+    assert.deepEqual(uptime.warnings, ['device_restarts']);
+
     await assert.rejects(call('get_history_trend', { interval: 'minute', to: start + 3 * 86400000 }), /2000/);
     assert.equal((await call('get_history_stats')).maxPga, 20); // queue recovers
   } finally { store.close(); }
@@ -197,6 +219,50 @@ function testSpectrum() {
     assert.equal(empty.samples, 0);
     assert.deepEqual(empty.psd, []);
   } finally { store.close(); }
+}
+
+function testCapacity() {
+  // The growth rate is measured against the wall clock, so seed frames near now.
+  const seed = (store, frames) => {
+    const now = Date.now();
+    for (let i = 0; i < frames; i++) {
+      store.insertFrame({ receivedAt: now - i * 500, ts: now - i * 500 - 10, frameId: 1000 + i,
+        n: 1, x: [Math.sin(i)], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+    }
+  };
+  const run = (retentionDays) => {
+    const store = openStoreSafe({ dbPath: ':memory:', retentionDays });
+    try {
+      seed(store, 60);
+      return store.runAnalysis('get_storage_forecast', { days: 1, horizonDays: 30 });
+    } finally { store.close(); }
+  };
+  // retentionDays 0 means history is never pruned, so growth has no ceiling.
+  const open = run(0);
+  assert.equal(open.frames, 60);
+  assert.equal(open.lookbackDays, 1);
+  assert.equal(open.horizonDays, 30);
+  assert.equal(open.rate.framesPerDay, 60);
+  assert.ok(open.dbBytes > 0);
+  assert.ok(open.rate.bytesPerFrame > 0);
+  assert.ok(open.rate.bytesPerDay > 0);
+  assert.equal(open.retentionDays, 0);
+  assert.equal(open.pruneEnabled, false);
+  assert.equal(open.steadyState, null);
+  assert.equal(open.disk, null); // an in-memory database has no file to measure
+  assert.ok(open.observedRetentionDays >= 0);
+  assert.equal(open.projectedFrames, 60 * 31);
+  assert.ok(open.projectedBytes > open.totalBytes);
+  assert.deepEqual(open.warnings, ['unbounded_growth']);
+
+  const pruned = run(30);
+  assert.equal(pruned.pruneEnabled, true);
+  assert.equal(pruned.retentionDays, 30);
+  assert.equal(pruned.steadyState.frames, 60 * 30);
+  assert.ok(pruned.steadyState.bytes > 0);
+  assert.ok(!pruned.warnings.includes('unbounded_growth'));
+  // Growth stops at steady state, well before the 30 day horizon ends.
+  assert.ok(pruned.projectedBytes < pruned.totalBytes + pruned.rate.bytesPerDay * 30);
 }
 
 function testEventTools() {
@@ -273,6 +339,9 @@ if (!isMainThread) {
   assert.throws(() => analysisOptions('get_event_comparison', {}), /compareFrom is required/);
   assert.equal(analysisOptions('get_event_comparison', { compareFrom: start }).compareTo, start + 600000);
   assert.deepEqual(ANALYSIS_TOOLS.find(t => t.name === 'get_event_comparison').inputSchema.required, ['compareFrom']);
+  assert.equal(analysisOptions('get_storage_forecast', {}).horizonDays, 90);
+  assert.throws(() => analysisOptions('get_storage_forecast', { days: 0 }), /Invalid/);
+  assert.throws(() => analysisOptions('get_sensor_uptime_analysis', { limit: 0 }), /Invalid/);
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
@@ -284,6 +353,7 @@ if (!isMainThread) {
       testLargeRange();
       testSpectrum();
       testEventTools();
+      testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');
   console.log('OK analysis and MCP tests');

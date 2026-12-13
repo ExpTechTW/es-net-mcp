@@ -1,4 +1,6 @@
 // Read-only analysis over existing frame summaries and numeric status records.
+import fs from 'node:fs';
+import path from 'node:path';
 import { intensityBucket } from './decode.mjs';
 
 const DAY = 86400000;
@@ -68,6 +70,15 @@ export const ANALYSIS_TOOLS = [
     windowMs: { type: 'integer', minimum: 1000, maximum: 600000, description: 'Waveform length per window. Defaults to ten minutes, the longest span analysed in one call.' },
     axis: { type: 'string', enum: ['vector', 'x', 'y', 'z'], default: 'vector', description: 'vector sums the three axis spectra.' },
   }, ['compareFrom']),
+  tool('get_storage_forecast', 'Project database growth from the recent frame rate: bytes per day, when pruning reaches steady state, and how long the disk lasts.', {
+    ...range,
+    days: integer(1, 365, 7, 'Lookback window in days used to measure the current growth rate.'),
+    horizonDays: integer(1, 3650, 90, 'How far ahead to project.'),
+  }),
+  tool('get_sensor_uptime_analysis', 'Availability of the device and its data over a range: status minute coverage, frame coverage, restarts and outage windows.', {
+    ...range,
+    limit: integer(1, 200, 20, 'Maximum restarts and outages to list.'),
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -126,6 +137,7 @@ export function analysisOptions(name, args, now = Date.now()) {
     o.compareTo = o.compareTo === undefined ? o.compareFrom + o.windowMs : timestamp(o.compareTo);
     if (o.compareFrom >= o.compareTo) throw new Error('compareFrom must precede compareTo');
   }
+  if (name === 'get_storage_forecast') o.now = now;
   return o;
 }
 
@@ -553,6 +565,127 @@ function eventComparison(db, o) {
   } };
 }
 
+// --- capacity and availability --------------------------------------------
+
+const perDay = (count, days) => days > 0 ? count / days : null;
+const round6 = v => v == null ? null : +Number(v).toPrecision(6);
+
+function fileBytes(file) {
+  try { return fs.statSync(file).size; } catch { return 0; }
+}
+
+// Disk figures need the database path, which only the store knows. An
+// in-memory database has no file, so it reports null instead of guessing.
+function diskSpace(file) {
+  if (!file || file === ':memory:') return { disk: null, error: null };
+  try {
+    const s = fs.statfsSync(path.dirname(path.resolve(file)));
+    const totalBytes = s.blocks * s.bsize;
+    return { disk: { freeBytes: s.bavail * s.bsize, totalBytes,
+      usedPct: totalBytes ? +((1 - s.bavail / s.blocks) * 100).toFixed(2) : null }, error: null };
+  } catch (e) { return { disk: null, error: e && e.message || String(e) }; }
+}
+
+function storageForecast(db, o) {
+  const pageBytes = db.prepare(`SELECT (SELECT page_count FROM pragma_page_count())
+    * (SELECT page_size FROM pragma_page_size()) AS bytes`).get().bytes;
+  const total = db.prepare(`SELECT COUNT(*) AS frames, COALESCE(SUM(n),0) AS samples,
+    MIN(recv_at) AS firstAt, MAX(recv_at) AS lastAt FROM frames`).get();
+  const statusRows = db.prepare(`SELECT COUNT(*) AS c FROM status_log`).get().c;
+  const since = o.now - o.days * DAY;
+  const recent = db.prepare(`SELECT COUNT(*) AS frames, COALESCE(SUM(n),0) AS samples
+    FROM frames WHERE recv_at >= ? AND recv_at < ?`).get(since, o.now + 1);
+  const recentStatus = db.prepare(`SELECT COUNT(*) AS c FROM status_log WHERE ts >= ? AND ts < ?`)
+    .get(since, o.now + 1).c;
+
+  const walBytes = o.file && o.file !== ':memory:' ? fileBytes(`${o.file}-wal`) : 0;
+  const shmBytes = o.file && o.file !== ':memory:' ? fileBytes(`${o.file}-shm`) : 0;
+  const totalBytes = pageBytes + walBytes + shmBytes;
+  const { disk, error: diskError } = diskSpace(o.file);
+
+  const framesPerDay = perDay(recent.frames, o.days);
+  const bytesPerFrame = total.frames ? totalBytes / total.frames : null;
+  const bytesPerDay = bytesPerFrame == null || framesPerDay == null ? null : bytesPerFrame * framesPerDay;
+  const observedRetentionDays = total.firstAt == null ? null : (o.now - total.firstAt) / DAY;
+  const retentionDays = o.retentionDays ?? 0;
+  const pruneEnabled = retentionDays > 0;
+
+  const rate = { framesPerDay: round6(framesPerDay), samplesPerDay: round6(perDay(recent.samples, o.days)),
+    statusRowsPerDay: round6(perDay(recentStatus, o.days)), bytesPerFrame: round6(bytesPerFrame),
+    bytesPerDay: bytesPerDay == null ? null : Math.round(bytesPerDay) };
+
+  // With pruning on, the database stops growing once it holds retentionDays of
+  // data; without pruning the projection simply keeps adding bytesPerDay.
+  const growingDays = pruneEnabled ? Math.min(o.horizonDays, Math.max(0, retentionDays - (observedRetentionDays ?? 0))) : o.horizonDays;
+  const steadyStateFrames = pruneEnabled && framesPerDay != null ? framesPerDay * retentionDays : null;
+  const steadyStateBytes = steadyStateFrames != null && bytesPerFrame != null ? steadyStateFrames * bytesPerFrame : null;
+  const projectedBytes = bytesPerDay == null ? totalBytes : Math.round(totalBytes + bytesPerDay * growingDays);
+  const projectedFrames = framesPerDay == null ? total.frames : Math.round(total.frames + framesPerDay * growingDays);
+  const daysUntilDiskFull = disk && bytesPerDay ? Math.floor(disk.freeBytes / bytesPerDay) : null;
+
+  const warnings = [];
+  if (!total.frames) warnings.push('no_frames');
+  if (!pruneEnabled && framesPerDay > 0) warnings.push('unbounded_growth');
+  if (diskError) warnings.push('disk_free_unknown');
+  if (pruneEnabled && steadyStateBytes != null && disk && steadyStateBytes > disk.freeBytes) warnings.push('steady_state_exceeds_disk');
+  if (!pruneEnabled && daysUntilDiskFull != null && daysUntilDiskFull < 30) warnings.push('disk_low');
+
+  return { now: iso(o.now), dbBytes: pageBytes, walBytes, shmBytes, totalBytes,
+    frames: total.frames, samples: total.samples, statusRows,
+    firstFrameAt: iso(total.firstAt), lastFrameAt: iso(total.lastAt), observedRetentionDays: round6(observedRetentionDays),
+    rate, retentionDays, pruneEnabled, horizonDays: o.horizonDays, lookbackDays: o.days,
+    steadyState: steadyStateBytes == null ? null : { frames: Math.round(steadyStateFrames), bytes: Math.round(steadyStateBytes),
+      reachedInDays: round6(Math.max(0, retentionDays - (observedRetentionDays ?? 0))) },
+    projectedBytes, projectedFrames, projectedAt: iso(o.now + growingDays * DAY),
+    disk: disk ? { ...disk, daysUntilDiskFull } : null, warnings };
+}
+
+// Availability is measured on two axes: status rows prove the device reported a
+// minute, valid frames prove the sensor actually delivered usable data then.
+function uptimeAnalysis(db, o) {
+  const expectedMinutes = Math.max(1, Math.ceil((o.to - o.from) / 60000));
+  const rows = db.prepare(`SELECT ts, uptime_s AS uptimeS FROM status_log WHERE ts >= ? AND ts < ? ORDER BY ts`)
+    .all(o.from, o.to);
+  const restarts = [];
+  let prev = null, sumUptime = 0, countedUptime = 0, maxUptimeS = null, lastUptimeS = null;
+  for (const r of rows) {
+    if (r.uptimeS != null) {
+      sumUptime += r.uptimeS;
+      countedUptime++;
+      maxUptimeS = maxUptimeS == null ? r.uptimeS : Math.max(maxUptimeS, r.uptimeS);
+      lastUptimeS = r.uptimeS;
+    }
+    if (prev && prev.uptimeS != null && r.uptimeS != null && r.uptimeS < prev.uptimeS) {
+      restarts.push({ at: iso(r.ts), fromS: prev.uptimeS, toS: r.uptimeS });
+    }
+    prev = r;
+  }
+  const outages = [];
+  for (let i = 1; i < rows.length; i++) {
+    const gap = rows[i].ts - rows[i - 1].ts;
+    if (gap > 2 * 60000) outages.push({ from: iso(rows[i - 1].ts + 60000), to: iso(rows[i].ts), durationMs: gap - 60000 });
+  }
+  const frames = db.prepare(`SELECT COUNT(DISTINCT CAST(recv_at / 60000 AS INTEGER)) AS minutes, COUNT(*) AS c
+    FROM frames WHERE ${windowSql} AND ${valid}`).get(o.from, o.to);
+  const statusCoveragePct = Math.min(100, +((100 * rows.length) / expectedMinutes).toFixed(2));
+  const frameCoveragePct = Math.min(100, +((100 * frames.minutes) / expectedMinutes).toFixed(2));
+  const warnings = [];
+  if (!rows.length) warnings.push('no_status');
+  if (!frames.c) warnings.push('no_valid_frames');
+  if (restarts.length) warnings.push('device_restarts');
+  if (outages.length) warnings.push('status_gaps');
+  if (statusCoveragePct < 95) warnings.push('low_status_coverage');
+  if (frameCoveragePct < 95) warnings.push('low_frame_coverage');
+  return { expectedMinutes, downMinutes: Math.max(0, expectedMinutes - rows.length),
+    statusMinutes: rows.length, statusCoveragePct,
+    validFrameMinutes: frames.minutes, validFrames: frames.c, frameCoveragePct,
+    restartCount: restarts.length, restarts: restarts.slice(-o.limit),
+    outageCount: outages.length, outages: outages.slice(0, o.limit),
+    longestOutageMs: outages.reduce((m, x) => Math.max(m, x.durationMs), 0),
+    meanUptimeS: countedUptime ? Math.round(sumUptime / countedUptime) : null,
+    maxUptimeS, lastUptimeS, warnings };
+}
+
 export function analyze(db, name, o) {
   const bounds = { from: iso(o.from), to: iso(o.to) };
   switch (name) {
@@ -567,6 +700,8 @@ export function analyze(db, name, o) {
     case 'get_band_energy': return { ...bounds, ...bandEnergy(db, o) };
     case 'get_event_detail': return { ...bounds, ...eventDetail(db, o) };
     case 'get_event_comparison': return { ...bounds, ...eventComparison(db, o) };
+    case 'get_storage_forecast': return { ...bounds, ...storageForecast(db, o) };
+    case 'get_sensor_uptime_analysis': return { ...bounds, ...uptimeAnalysis(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

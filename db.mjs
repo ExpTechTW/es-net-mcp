@@ -412,6 +412,9 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     };
     const runAnalysis = (name, args = {}) => {
       const options = name === 'export_history' ? args : analysisOptions(name, args);
+      // The forecast needs the file path and the configured retention, which
+      // only the store knows; the worker receives them with the job.
+      if (name === 'get_storage_forecast') { options.file = file; options.retentionDays = retentionDays; }
       flush();
       if (file === ':memory:' && name === 'export_history') return exportRows(db, options);
       if (file === ':memory:') return analyze(db, name, options);
