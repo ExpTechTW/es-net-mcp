@@ -41,7 +41,11 @@ CREATE TABLE IF NOT EXISTS status_log (
   rssi      INTEGER,
   cpu0 REAL, cpu1 REAL,
   vin  REAL, iin  REAL,
-  tasks     INTEGER
+  tasks     INTEGER,
+  -- status v3: heapDetail + level (gravity vector and leveled flag). NULL before a
+  -- v3 status frame arrives, so v1/v2 devices simply leave these columns empty.
+  heap_alloc INTEGER, heap_blocks_alloc INTEGER, heap_blocks_free INTEGER,
+  gx REAL, gy REAL, gz REAL, leveled INTEGER
 );
 CREATE TABLE IF NOT EXISTS net_log (
   ts        INTEGER PRIMARY KEY, -- host time rounded to the minute (INSERT OR REPLACE)
@@ -202,12 +206,23 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     db.exec("PRAGMA busy_timeout=3000;");
     db.exec(SCHEMA);
 
+    // The v3 status columns were added after the first release, so a database
+    // created earlier needs them APPENDED; CREATE TABLE IF NOT EXISTS will not
+    // touch an existing table. sqlite has no ADD COLUMN IF NOT EXISTS, so check
+    // table_info first and keep this list in step with the status_log schema.
+    const statusColumns = new Set(db.prepare("PRAGMA table_info(status_log)").all().map((c) => c.name));
+    for (const [name, type] of [["heap_alloc", "INTEGER"], ["heap_blocks_alloc", "INTEGER"],
+      ["heap_blocks_free", "INTEGER"], ["gx", "REAL"], ["gy", "REAL"], ["gz", "REAL"], ["leveled", "INTEGER"]]) {
+      if (!statusColumns.has(name)) db.exec(`ALTER TABLE status_log ADD COLUMN ${name} ${type}`);
+    }
+
     const stInsertFrame = db.prepare(`INSERT INTO frames
       (ts, recv_at, frame_id, n, intensity, a, pga, rms_x, rms_y, rms_z, pk_x, pk_y, pk_z, online, err, wav)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
     const stInsertStatus = db.prepare(`INSERT OR REPLACE INTO status_log
-      (ts, uptime_s, heap_free, heap_min, heap_total, rssi, cpu0, cpu1, vin, iin, tasks)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+      (ts, uptime_s, heap_free, heap_min, heap_total, rssi, cpu0, cpu1, vin, iin, tasks,
+       heap_alloc, heap_blocks_alloc, heap_blocks_free, gx, gy, gz, leveled)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
     const stInsertIdentity = db.prepare(`INSERT OR REPLACE INTO net_log
       (ts, ssid, bssid, ip, gateway, netmask, dns, auth, phy, tx_dbm, disconnects, last_reason, hostname, chip_id, model, fw)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
@@ -337,6 +352,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     const insertStatus = (st) => {
       if (closed || !st) return;
       try {
+        const hd = st.heapDetail || {}, g = st.level?.gravity || null;
         stInsertStatus.run(
           Math.floor(Date.now() / 60000) * 60000,
           st.uptimeS ?? null,
@@ -345,6 +361,9 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
           st.cpu?.[0] ?? null, st.cpu?.[1] ?? null,
           st.power?.vin ?? null, st.power?.iin ?? null,
           Array.isArray(st.tasks) ? st.tasks.length : null,
+          hd.allocated ?? null, hd.allocBlocks ?? null, hd.freeBlocks ?? null,
+          g?.[0] ?? null, g?.[1] ?? null, g?.[2] ?? null,
+          st.level?.leveled == null ? null : (st.level.leveled ? 1 : 0),
         );
       } catch (e) { say(`[db] status insert failed: ${e && e.message || e}`); }
     };

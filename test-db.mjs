@@ -60,6 +60,68 @@ assert.equal(st.frames, 3);
 assert.equal(st.statusRows, 1);
 assert.ok(st.bytes > 0);
 
+// ---- status v3 detail is persisted, not just decoded ----
+store.insertStatus({
+  uptimeS: 99,
+  heap: { free: 8000, min: 7000, total: 4096 },
+  heapDetail: { allocated: 122020, allocBlocks: 431, freeBlocks: 17 },
+  wifi: { rssi: -61 },
+  cpu: [1, 2],
+  power: { vin: 5.0, iin: 0.1 },
+  net: { gateway: "192.168.50.1" },
+  level: { gravity: [0.0012, -0.0034, 1.0164], leveled: true },
+  tasks: [1, 2, 3],
+});
+store.flush();
+const hist = await store.runAnalysis("query_status_history", { from: BASE - 3600000, to: Date.now() + 60000 });
+const v3row = hist.rows.find(r => r.uptimeS === 99);
+assert.ok(v3row, `v3 status row stored, got ${JSON.stringify(hist.rows.map(r => r.uptimeS))}`);
+assert.equal(v3row.heapAllocated, 122020, "v3 heapDetail.allocated stored");
+assert.equal(v3row.heapBlocksAlloc, 431);
+assert.equal(v3row.heapBlocksFree, 17);
+assert.deepEqual(v3row.gravity, [0.0012, -0.0034, 1.0164], `gravity round-trip, got ${JSON.stringify(v3row.gravity)}`);
+assert.equal(v3row.leveled, true, "leveled stored as a real boolean");
+
+// ---- a pre-v3 database file is migrated in place ----
+const { DatabaseSync } = await import("node:sqlite");
+const legacyFile = path.join(dir, "legacy.db");
+const legacyTs = BASE - 3600000; // an hour back: cannot collide with insertStatus's minute rounding
+{
+  const old = new DatabaseSync(legacyFile);
+  // Exactly the status_log released before v3 support: no heap_alloc / gx..gz / leveled.
+  old.exec(`CREATE TABLE status_log (
+    ts INTEGER PRIMARY KEY, uptime_s INTEGER,
+    heap_free INTEGER, heap_min INTEGER, heap_total INTEGER,
+    rssi INTEGER, cpu0 REAL, cpu1 REAL, vin REAL, iin REAL, tasks INTEGER);`);
+  old.prepare("INSERT INTO status_log (ts, uptime_s, heap_free) VALUES (?,?,?)").run(legacyTs, 7, 555);
+  old.close();
+}
+const migrated = openStoreSafe({ dbPath: legacyFile, retentionDays: 7 });
+assert.equal(migrated.enabled, true, "legacy file opens");
+migrated.insertStatus({ uptimeS: 8, level: { gravity: [0, 0, 1], leveled: false } });
+migrated.flush();
+const mrows = (await migrated.runAnalysis("query_status_history",
+  { from: legacyTs - 60000, to: Date.now() + 60000 })).rows;
+assert.equal(mrows.length, 2, "legacy row survives the migration alongside the new one");
+const oldRow = mrows.find(r => r.uptimeS === 7);
+const newRow = mrows.find(r => r.uptimeS === 8);
+assert.equal(oldRow.heapFree, 555, "pre-migration data is intact");
+assert.equal(oldRow.heapAllocated, null, "legacy row back-fills as NULL, not 0");
+assert.equal(oldRow.leveled, null, "legacy row has no leveled flag at all");
+assert.equal(newRow.leveled, false, "false must survive as false, not NULL");
+assert.deepEqual(newRow.gravity, [0, 0, 1]);
+migrated.close();
+
+// A v1/v2 device leaves the v3 columns NULL rather than writing a zero vector.
+store.insertStatus({ uptimeS: 101, heap: { free: 1 }, level: null, heapDetail: null });
+store.flush();
+const v2row = (await store.runAnalysis("query_status_history",
+  { from: BASE - 3600000, to: Date.now() + 60000 })).rows.find(r => r.uptimeS === 101);
+assert.ok(v2row, "v1/v2 status still written");
+assert.equal(v2row.heapFree, 1, "v1/v2 columns unaffected");
+assert.equal(v2row.gravity, null, "missing gravity stays null, never a zero vector");
+assert.equal(v2row.leveled, null, "missing leveled stays null, never false");
+
 const csv = store.export({ format: "csv", outPath: path.join(dir, "out.csv") });
 assert.equal(csv.rows, 3);
 const text = fs.readFileSync(csv.path, "utf8");
