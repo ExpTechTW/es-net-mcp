@@ -215,7 +215,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_connection_status` | SSE 連線狀態、錯誤、幀計數（URL/bootId 預設遮罩） |
 | `get_dashboard` | **官網儀表板全部指標一次帶走**：頂部狀態、六個指標磚、波形 RMS/峰值、震度歷史（環不足時自動從 SQLite 補回，`historyCoverage` 標示來源與覆蓋率）、網路（auth/PHY/TX power/斷線原因）、系統（heap 細項/任務）、感測器與時間（傾斜/時鐘漂移/延遲）、電源與串流計數 |
 | `query_history` | 查本地 SQLite 歷史（重啟不消失）：時間區間內的每幀 intensity/PGA/RMS/峰值，可選帶原始 x/y/z 波形 |
-| `export_history` | 把歷史匯出成 CSV 或 JSONL 檔（回傳 `path`/`rows`/`bytes`） |
+| `export_history` | 把歷史匯出成 CSV 或 JSONL 檔（回傳 `path`/`rows`/`bytes`）；未指定 `path` 時寫到系統暫存目錄的 `es-net-history-<毫秒時間戳>.<csv\|jsonl>` |
 | `get_db_stats` | 資料庫狀態：引擎、檔案路徑與大小、幀數、首/末幀時間、狀態列數、保留天數 |
 | `get_identity` | 讀 opt-in 的身分紀錄（SSID/BSSID/IP/gateway/DNS/hostname/chipId…）；未開啟時回報如何啟用 |
 | `get_history_stats` | 有效幀數、樣本數、PGA 最小／平均／最大值、P50／P95／P99、峰值時間、震度分布、達 `threshold` 的幀數與估計覆蓋率 |
@@ -256,6 +256,12 @@ oled_sleep=1&buzz1=2&buzz2=4
 - PGA 使用每幀三軸向量長度最大值，沿用 XYZ 單位。分位數採最近秩法。統計、趨勢及基準按有效資料列計算，排除離線、錯誤、空幀與無 PGA 的資料。`vectorRms` 的分位數按每幀合成 RMS 計算，`rms` 為各幀等權的均方根。沒有資料時統計量為 `null`，計數為 0。
 - `frameMs` 預設 500。覆蓋率為有效幀數除以查詢期間預期幀數（向上取整），最高 100%。覆蓋率與事件偵測會略過相鄰且序號與裝置時間皆相同的重複幀。接收間隔超過 1.5 倍 `frameMs` 視為缺口，列出前 20 個。`missingIds` 為相鄰序號向前跳號的估計值。`meanReceiveMinusDeviceMs` 也受裝置時鐘偏差影響。
 - 健康判定採經驗門檻。RSSI 低於 −80 dBm、可用記憶體低於 10%、單核心 CPU 達 95%、覆蓋率低於 95%、資料缺口、序號或時鐘異常、感測器錯誤及運行秒數下降等情況會產生警示。完全沒有資料時回傳 `unknown`。
+
+**匯出檔案**
+
+`export_history` 沒給 `path` 時寫到系統暫存目錄，檔名是 `es-net-history-<毫秒時間戳>.<csv|jsonl>`（Windows 上即 `%TEMP%`，例如 `C:\Users\<user>\AppData\Local\Temp\es-net-history-1797200344182.csv`）。檔名取 `Date.now()`、開檔用獨佔模式，所以每次匯出都是新檔、不會覆蓋既有檔案；這些檔案也**不會自動清除**，重複用預設路徑匯出會一直累積，需要保留或清理請自行處理，或直接傳 `path` 指定位置。
+
+CSV 欄位固定為 `tsIso, receivedAtIso, frameId, count, intensity, a, pga, rms_x, rms_y, rms_z, pk_x, pk_y, pk_z, sensorOnline, sensorError`；選 `format: "jsonl"` 再加 `includeWaveform: true` 才會帶入原始波形。輸出以分頁流式寫入，多日匯出不會把整份檔案放進記憶體。
 
 **事件判讀**
 
