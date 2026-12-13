@@ -127,6 +127,10 @@ node server.mjs
 | `get_latest_samples` | 最新一幀 x/y/z + summary（last sample、max \|v\|、intensity bucket） |
 | `get_sample_window` | 近 `windowMs` 聚合：幀數、樣本數、max intensity/a/vector，並以 `windowCoverage` 回報記憶體環能覆蓋多少視窗；可選 `includeSeries` 拉序列 |
 | `stream_samples` | 即時等下 N 幀（地震當下抓波形用）；`includeWaveform` 一併回傳 x/y/z，環滿時仍照樣收到新幀 |
+| `get_spectrum` | 計算指定時間範圍內波形的單邊功率譜密度 (PSD)，可用於比較不同時段的頻率成分 |
+| `get_band_energy` | 計算特定頻率範圍內的總能量，可用於區分交通/機器噪音與寬頻震動 |
+| `get_history_stats` | 有效幀數、樣本數、PGA 最小／平均／最大值、PGA 分位數 (P50/P95/P99)、峰值時間、震度分布、達 `threshold` 的幀數與估計覆蓋率 |
+| `get_history_trend` | 從 `from` 起按 `interval` 分組，支援 `minute`、`hour`（預設）、`day`。僅列有有效資料的時段，查詢範圍最多 2,000 個區間 |
 | `get_connection_status` | SSE 連線狀態、錯誤、幀計數（URL/bootId 預設遮罩） |
 | `get_dashboard` | **官網儀表板全部指標一次帶走**：頂部狀態、六個指標磚、波形 RMS/峰值、震度歷史（環不足時自動從 SQLite 補回，`historyCoverage` 標示來源與覆蓋率）、網路（auth/PHY/TX power/斷線原因）、系統（heap 細項/任務）、感測器與時間（傾斜/時鐘漂移/延遲）、電源與串流計數 |
 | `query_history` | 查本地 SQLite 歷史（重啟不消失）：時間區間內的每幀 intensity/PGA/RMS/峰值，可選帶原始 x/y/z 波形 |

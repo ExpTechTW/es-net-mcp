@@ -40,6 +40,19 @@ export const ANALYSIS_TOOLS = [
     ...range, maxPga: { type: 'number', exclusiveMinimum: 0, description: 'Exclude frames with PGA above this value.' },
   }),
   tool('detect_events', 'Find vibration candidates by PGA or STA/LTA and merge nearby triggers. Does not confirm earthquakes.', { ...range, ...cadence, ...trigger }),
+  tool('get_spectrum', 'One-sided power spectral density of the stored waveform, so dominant vibration frequencies can be compared between periods.', {
+    ...range, ...cadence,
+    windowMs: integer(1000, 600000, 10000, 'Length of the waveform window to analyse, from the start of the range.'),
+    axis: { type: 'string', enum: ['vector', 'x', 'y', 'z'], default: 'vector', description: 'vector sums the three axis spectra.' },
+    bins: integer(8, 2048, 128, 'Number of output frequency bins after rebinning.'),
+  }),
+  tool('get_band_energy', 'Share of the waveform spectrum inside one frequency band, useful to separate traffic or machine noise from broadband shaking.', {
+    ...range, ...cadence,
+    windowMs: integer(1000, 600000, 10000, 'Length of the waveform window to analyse, from the start of the range.'),
+    lowFreq: { type: 'number', minimum: 0, default: 1, description: 'Inclusive lower band edge in Hz.' },
+    highFreq: { type: 'number', minimum: 0, default: 10, description: 'Exclusive upper band edge in Hz.' },
+    axis: { type: 'string', enum: ['vector', 'x', 'y', 'z'], default: 'vector', description: 'vector sums the three axis spectra.' },
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -296,6 +309,135 @@ function health(db, o, q) {
   return { level, warnings, status, quality: q };
 }
 
+// --- frequency domain -----------------------------------------------------
+// Waveforms are stored as interleaved float32 x,y,z. Read the BLOB directly:
+// db.mjs imports this module, so it cannot be imported back from here.
+function readWaveform(db, o) {
+  const rows = db.prepare(`SELECT recv_at, n, wav FROM frames
+    WHERE recv_at >= ? AND recv_at < ? AND wav IS NOT NULL AND n > 0
+    ORDER BY recv_at, id LIMIT 4000`).all(o.from, o.to);
+  const x = [], y = [], z = [];
+  let first = null, last = null, frames = 0;
+  for (const r of rows) {
+    if (first == null) first = r.recv_at;
+    if (r.recv_at - first >= o.windowMs) break;
+    const buf = Buffer.from(r.wav);
+    if (buf.length < r.n * 12) continue;
+    for (let i = 0; i < r.n; i++) {
+      x.push(buf.readFloatLE(i * 12));
+      y.push(buf.readFloatLE(i * 12 + 4));
+      z.push(buf.readFloatLE(i * 12 + 8));
+    }
+    last = r.recv_at;
+    frames++;
+  }
+  if (!frames) return { x, y, z, frames: 0, sampleRateHz: null, firstAt: null };
+  const spanMs = Math.max(o.frameMs, last - first + o.frameMs);
+  return { x, y, z, frames, sampleRateHz: x.length * 1000 / spanMs, firstAt: iso(first) };
+}
+
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const angle = -2 * Math.PI / len;
+    const wr = Math.cos(angle), wi = Math.sin(angle);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const ur = re[i + k], ui = im[i + k];
+        const vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci;
+        const vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
+        re[i + k] = ur + vr; im[i + k] = ui + vi;
+        re[i + k + len / 2] = ur - vr; im[i + k + len / 2] = ui - vi;
+        const nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr;
+      }
+    }
+  }
+}
+
+// One-sided PSD of one axis: Hann taper, mean removal, zero padding to a power
+// of two. Units are stored XYZ acceleration squared per Hz.
+function powerSpectrum(signal, fs) {
+  const n = signal.length;
+  let size = 1;
+  while (size < n) size <<= 1;
+  const win = new Float64Array(n);
+  let wss = 0;
+  for (let i = 0; i < n; i++) { win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1 || 1)); wss += win[i] * win[i]; }
+  const mean = signal.reduce((s, v) => s + v, 0) / n;
+  const re = new Float64Array(size), im = new Float64Array(size);
+  for (let i = 0; i < n; i++) re[i] = (signal[i] - mean) * win[i];
+  fft(re, im);
+  const half = size / 2;
+  const psd = new Float64Array(half);
+  const scale = 2 / (fs * wss);
+  for (let k = 0; k < half; k++) {
+    const p = (re[k] * re[k] + im[k] * im[k]) * scale;
+    psd[k] = k ? p : p / 2;
+  }
+  return { psd, df: fs / size };
+}
+
+function spectrumOf(db, o) {
+  const w = readWaveform(db, o);
+  const empty = { windowMs: o.windowMs, sampleRateHz: null, samples: 0, frames: 0, windowStart: null, axis: o.axis, frequencies: [], psd: [] };
+  if (!w.frames || w.x.length < 8) return { empty, full: null, wave: w };
+  const fs = w.sampleRateHz;
+  const axes = o.axis === 'vector' ? ['x', 'y', 'z'] : [o.axis];
+  let full = null;
+  for (const a of axes) {
+    const s = powerSpectrum(w[a], fs);
+    if (!full) full = { psd: s.psd, df: s.df };
+    else for (let k = 0; k < full.psd.length; k++) full.psd[k] += s.psd[k];
+  }
+  return { empty: { ...empty, sampleRateHz: +fs.toFixed(3), samples: w.x.length, frames: w.frames, windowStart: w.firstAt }, full, wave: w };
+}
+
+function spectrum(db, o) {
+  const { empty, full } = spectrumOf(db, o);
+  if (!full) return empty;
+  const n = full.psd.length;
+  const bins = Math.min(o.bins, n);
+  const per = Math.max(1, Math.floor(n / bins));
+  const frequencies = [], psd = [];
+  let peakFreq = 0, peakPsd = -1;
+  for (let k = 0; k < n; k++) if (full.psd[k] > peakPsd) { peakPsd = full.psd[k]; peakFreq = k * full.df; }
+  for (let b = 0; b < bins; b++) {
+    const start = b * per;
+    const end = b === bins - 1 ? n : start + per;
+    if (start >= n) break;
+    let sum = 0;
+    for (let k = start; k < end; k++) sum += full.psd[k];
+    frequencies.push(+(((start + end - 1) / 2) * full.df).toFixed(4));
+    psd.push(+(sum / (end - start)).toPrecision(6));
+  }
+  return { ...empty, frequencyStepHz: +(per * full.df).toPrecision(4),
+    peakFrequencyHz: +peakFreq.toFixed(3), peakPsd: +peakPsd.toPrecision(6), frequencies, psd };
+}
+
+function bandEnergy(db, o) {
+  const { empty, full } = spectrumOf(db, o);
+  if (o.highFreq <= o.lowFreq) throw new Error('highFreq must exceed lowFreq');
+  if (!full) return { ...empty, bandLowHz: o.lowFreq, bandHighHz: o.highFreq, bandEnergy: 0, totalEnergy: 0, share: 0, peakFrequencyHz: null };
+  let band = 0, total = 0, peakFreq = 0, peakPsd = -1;
+  for (let k = 0; k < full.psd.length; k++) {
+    const f = k * full.df;
+    const e = full.psd[k] * full.df;
+    total += e;
+    if (f >= o.lowFreq && f < o.highFreq) band += e;
+    if (full.psd[k] > peakPsd) { peakPsd = full.psd[k]; peakFreq = f; }
+  }
+  return { ...empty, bandLowHz: o.lowFreq, bandHighHz: o.highFreq,
+    bandEnergy: +band.toPrecision(6), totalEnergy: +total.toPrecision(6),
+    share: total ? +(band / total).toFixed(4) : 0, peakFrequencyHz: +peakFreq.toFixed(3) };
+}
+
 export function analyze(db, name, o) {
   const bounds = { from: iso(o.from), to: iso(o.to) };
   switch (name) {
@@ -306,6 +448,8 @@ export function analyze(db, name, o) {
     case 'check_data_quality': return { ...bounds, ...scan(db, o, false).quality };
     case 'detect_events': return { ...bounds, ...scan(db, o, true).detection };
     case 'get_health_report': return { ...bounds, ...health(db, o, scan(db, o, false).quality) };
+    case 'get_spectrum': return { ...bounds, ...spectrum(db, o) };
+    case 'get_band_energy': return { ...bounds, ...bandEnergy(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

@@ -7,7 +7,7 @@ import { openStoreSafe, SQLITE_AVAILABLE } from './db.mjs';
 import { ANALYSIS_TOOLS, analysisOptions } from './analysis.mjs';
 
 const names = ['get_history_stats', 'get_history_trend', 'query_status_history', 'check_data_quality',
-  'get_health_report', 'get_noise_baseline', 'detect_events', 'get_daily_report'];
+  'get_health_report', 'get_noise_baseline', 'detect_events', 'get_spectrum', 'get_band_energy', 'get_daily_report'];
 const date = '2025-01-01';
 const start = Date.parse(`${date}T00:00:00+08:00`);
 const range = { from: start, to: start + 120000 };
@@ -47,7 +47,7 @@ async function exerciseServer(file) {
       server.stdin.write(requests.map((r, id) => JSON.stringify({ jsonrpc: '2.0', id, ...r })).join('\n') + '\n');
     });
     const tools = replies.get(0).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 19);
+    assert.equal(new Set(tools).size, 21);
     for (const [i, name] of names.entries()) {
       assert.ok(tools.includes(name));
       const result = replies.get(i + 1);
@@ -59,9 +59,9 @@ async function exerciseServer(file) {
       assert.doesNotMatch(JSON.stringify(data), /private-ssid|chipId|hostname|bssid/i);
     }
     if (file) {
-      assert.equal(replies.get(7).structuredContent.count, 2); // [start, start + 120s)
-      assert.equal(replies.get(8).structuredContent.detection.count, 3); // full local day
-      assert.equal(replies.get(9).isError, true);
+      assert.equal(replies.get(3).structuredContent.count, 2); // query_status_history, [start, start + 120s)
+      assert.equal(replies.get(10).structuredContent.detection.count, 3); // get_daily_report, full local day
+      assert.equal(replies.get(11).isError, true);
     }
   } finally { clearTimeout(timer); await server.terminate(); }
 }
@@ -155,6 +155,47 @@ function testLargeRange() {
   } finally { store.close(); }
 }
 
+function testSpectrum() {
+  // In-memory keeps runAnalysis synchronous, so the assertions stay readable.
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  try {
+    // 25 samples every 500 ms is 50 Hz. 500 samples of a 5 Hz sine put the peak
+    // on an exact bin boundary, so the band share assertions stay stable.
+    const hz = 5, sampleHz = 50;
+    for (let i = 0; i < 40; i++) {
+      const x = [], y = [], z = [];
+      for (let k = 0; k < 25; k++) {
+        const t = (i * 25 + k) / sampleHz;
+        x.push(Math.sin(2 * Math.PI * hz * t));
+        y.push(0);
+        z.push(0);
+      }
+      store.insertFrame({ receivedAt: start + i * 500, ts: start + i * 500 - 10, frameId: i,
+        n: 25, x, y, z, sensorOnline: true, intensity: 1 });
+    }
+    const spec = store.runAnalysis('get_spectrum', { ...range, windowMs: 10000, bins: 128 });
+    assert.equal(spec.sampleRateHz, 50);
+    assert.equal(spec.samples, 500);
+    assert.equal(spec.frames, 20);
+    assert.equal(spec.frequencies.length, 128);
+    assert.ok(Math.abs(spec.peakFrequencyHz - hz) < 0.1, `peak ${spec.peakFrequencyHz}`);
+    assert.ok(spec.psd.every(v => Number.isFinite(v) && v >= 0));
+    assert.ok(spec.psd.some(v => v > 0));
+    // The vector spectrum sums the axes, so zeroed y/z keep it identical to x.
+    const xOnly = store.runAnalysis('get_spectrum', { ...range, windowMs: 10000, bins: 128, axis: 'x' });
+    assert.deepEqual(xOnly.psd, spec.psd);
+    const band = store.runAnalysis('get_band_energy', { ...range, windowMs: 10000, lowFreq: 4, highFreq: 6 });
+    assert.ok(band.share > 0.9, `share ${band.share}`);
+    assert.ok(band.bandEnergy > 0 && band.bandEnergy <= band.totalEnergy);
+    assert.ok(Math.abs(band.peakFrequencyHz - hz) < 0.1);
+    assert.ok(store.runAnalysis('get_band_energy', { ...range, windowMs: 10000, lowFreq: 0.1, highFreq: 2 }).share < 0.05);
+    assert.throws(() => store.runAnalysis('get_band_energy', { ...range, lowFreq: 6, highFreq: 4 }), /exceed/);
+    const empty = store.runAnalysis('get_spectrum', { ...range, from: start + 3600000, to: start + 7200000 });
+    assert.equal(empty.samples, 0);
+    assert.deepEqual(empty.psd, []);
+  } finally { store.close(); }
+}
+
 if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
   await import('./server.mjs');
@@ -165,6 +206,8 @@ if (!isMainThread) {
   assert.throws(() => analysisOptions('get_daily_report', { date: '2025-02-29' }), /Invalid/);
   assert.throws(() => analysisOptions('get_history_trend', { interval: 'bogus' }), /Invalid/);
   assert.throws(() => analysisOptions('query_status_history', { limit: 0 }), /Invalid/);
+  assert.throws(() => analysisOptions('get_spectrum', { windowMs: 10 }), /Invalid/);
+  assert.equal(analysisOptions('get_spectrum', {}).bins, 128);
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
@@ -174,6 +217,7 @@ if (!isMainThread) {
       await testHistory(file);
       await exerciseServer(file);
       testLargeRange();
+      testSpectrum();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');
   console.log('OK analysis and MCP tests');
