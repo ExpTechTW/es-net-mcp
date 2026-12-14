@@ -43,14 +43,16 @@ async function callTool(rpc, name, args = {}, timeoutMs) {
   return msg.result.structuredContent;
 }
 
-async function waitConnected(rpc, want = true) {
+async function waitStatus(rpc, predicate, message) {
   for (let i = 0; i < 120; i++) {
     const s = await callTool(rpc, 'get_connection_status');
-    if (s.connected === want) return s;
+    if (predicate(s)) return s;
     await sleep(50);
   }
-  throw new Error(`stream never became ${want ? 'connected' : 'disconnected'}`);
+  throw new Error(message);
 }
+
+const waitConnected = (rpc) => waitStatus(rpc, (s) => s.connected, 'stream never connected');
 
 async function suite() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-live-'));
@@ -58,7 +60,7 @@ async function suite() {
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL(import.meta.url), {
     stdin: true, stdout: true, stderr: true, transferList: [port2],
-    argv: ['--url', 'http://device.local/events', '--db', file, '--db-retention-days', '0',
+    argv: ['--url', 'http://device.local/events?fixture=1', '--db', file, '--db-retention-days', '0',
       '--history-cap', '3', '--stall-ms', '1000', '--no-redact'],
     workerData: { mock: true, control: port2 },
   });
@@ -88,6 +90,8 @@ async function suite() {
     assert.equal(ring.historyCap, 3);
     assert.equal(ring.stallMs, 1000);
     assert.equal(ring.historyFrames, 3, 'ring must stay at --history-cap');
+    assert.equal(ring.resume.requests, 0);
+    assert.equal(ring.resume.lastFrameId, 102);
     const pendingStream = callTool(rpc, 'stream_samples', { frames: 4, timeoutMs: 5000, includeWaveform: true });
     await sleep(100);
     for (let i = 0; i < 4; i++) send({ type: 'push', ts: base + 2000 + i * 500, frameId: 200 + i });
@@ -104,25 +108,48 @@ async function suite() {
     assert.equal(after.counts.data - before.counts.data, 0, 'replayed frames must not be stored again');
     assert.equal(after.counts.duplicates - before.counts.duplicates, 3, 'replays must be counted as duplicates');
 
-    // 3. stream_samples times out cleanly when the device stays quiet.
+    // 3. The watchdog reconnects. The device can replay 206–207 but has lost 204–205.
+    send({ type: 'nextConnection', after: 203, range: [206, 207], frames: [
+      { ts: base + 3500, frameId: 203 },
+      { ts: base + 5000, frameId: 206 }, { ts: base + 5500, frameId: 207 }, { ts: base + 6000, frameId: 208 },
+    ] });
+    const reconnected = await waitStatus(rpc, (s) => s.resume.lastFrameId === 208, 'replay never arrived');
+    assert.ok(reconnected.stalls > after.stalls);
+    assert.equal(reconnected.activeUrl, ring.activeUrl, 'resume must first try the endpoint that was streaming');
+    assert.equal(reconnected.resume.requestedAfter, 203);
+    assert.deepEqual(reconnected.resume.advertisedRange, { from: 206, to: 207 });
+    assert.equal(reconnected.resume.recoveredFrames, 2);
+    assert.equal(reconnected.resume.skippedIds - after.resume.skippedIds, 2);
+    assert.equal(reconnected.counts.data - after.counts.data, 3);
+    assert.equal(reconnected.counts.duplicates - after.counts.duplicates, 1);
+    const replayed = await callTool(rpc, 'query_history', { from: base + 5000, to: base + 5500, timeField: 'device', order: 'asc' });
+    assert.deepEqual(replayed.frames.map((frame) => frame.frameId), [206, 207]);
+
+    // 4. On reboot the device can reuse both ids and timestamps. Reconnect again
+    // to check that the next request uses the new boot's cursor.
+    send({ type: 'nextConnection', close: true, boot: 'fedcba98', after: 208, range: [209, 210], frames: [
+      { ts: base, frameId: 100 },
+    ] });
+    const rebooted = await waitStatus(rpc, (s) => s.resume.bootChanges === 1 && s.resume.lastFrameId === 100, 'new boot never arrived');
+    assert.equal(rebooted.counts.data - reconnected.counts.data, 1);
+    assert.equal(rebooted.resume.advertisedRange, null, 'a replay range advertised by a new boot must be ignored');
+    assert.equal(rebooted.resume.skippedIds, reconnected.resume.skippedIds);
+    send({ type: 'nextConnection', close: true, after: 100, range: [101, 101], frames: [{ ts: base + 500, frameId: 101 }] });
+    const resumedAgain = await waitStatus(rpc, (s) => s.resume.lastFrameId === 101, 'new boot cursor was not reused');
+    assert.equal(resumedAgain.resume.requestedAfter, 100);
+    assert.equal(resumedAgain.resume.recoveredFrames, 3);
+
+    // 4b. A connection that sends no ": boot" comment is not a reboot: the cursor
+    // must survive it, so the next request still asks for the frames after 101.
+    send({ type: 'nextConnection', close: true, noBoot: true, after: 101, range: [102, 102], frames: [{ ts: base + 1000, frameId: 102 }] });
+    const bootless = await waitStatus(rpc, (s) => s.resume.lastFrameId === 102, 'frames without a boot comment were not accepted');
+    assert.equal(bootless.resume.bootChanges, 1, 'a missing boot comment must not count as a reboot');
+    assert.equal(bootless.resume.requests - resumedAgain.resume.requests, 1);
+    assert.equal(bootless.resume.requestedAfter, 101);
+
     const empty = await callTool(rpc, 'stream_samples', { frames: 2, timeoutMs: 1200 });
     assert.equal(empty.collected, 0);
     assert.equal(empty.truncatedByTimeout, true);
-
-    // 4. A quiet-but-open stream is dropped by the watchdog and reconnected.
-    const stalledFrom = await callTool(rpc, 'get_connection_status');
-    send({ type: 'mode', mode: 'silent' });
-    for (let i = 0; i < 60; i++) {
-      const s = await callTool(rpc, 'get_connection_status');
-      if (s.stalls > stalledFrom.stalls) break;
-      await sleep(100);
-    }
-    const stalledTo = await callTool(rpc, 'get_connection_status');
-    assert.ok(stalledTo.stalls > stalledFrom.stalls, 'watchdog must record a stall');
-    send({ type: 'mode', mode: 'open' });
-    await waitConnected(rpc);
-    const reconnected = await callTool(rpc, 'get_connection_status');
-    assert.ok(reconnected.counts.data >= 7, 'frames from before the stall must survive the reconnect');
 
     // 5. A window longer than the ring is backfilled from SQLite, with coverage.
     const dash = await callTool(rpc, 'get_dashboard', { historyMs: 1800000, includeHistory: true });
@@ -197,15 +224,21 @@ async function suite() {
 // ---- worker side: fake fetch behaving like the device SSE endpoint ----
 async function fakeServer(control) {
   const enc = new TextEncoder();
-  let mode = 'open';
+  let boot = '0123abcd';
+  let nextConnection = null;
   const listeners = new Set();
+  const sseFrame = ({ ts, frameId }) => {
+    const bytes = encodeDataFrame(ts, samples(ts), 12.3, 0.42);
+    return `event: message\nid: ${frameId}\ndata: ${Buffer.from(bytes).toString('base64')}\n\n`;
+  };
 
   control.on('message', (msg) => {
-    if (msg.type === 'mode') { mode = msg.mode; return; }
-    if (msg.type !== 'push' || mode === 'silent') return;
-    const bytes = encodeDataFrame(msg.ts, samples(msg.ts), 12.3, 0.42);
-    const text = `event: message\nid: ${msg.frameId}\ndata: ${Buffer.from(bytes).toString('base64')}\n\n`;
-    for (const send of listeners) send(enc.encode(text));
+    if (msg.type === 'nextConnection') {
+      nextConnection = msg;
+      if (msg.close) for (const listener of listeners) listener.drop();
+    } else if (msg.type === 'push') {
+      for (const listener of listeners) listener.send(sseFrame(msg));
+    }
   });
 
   // JSON endpoints the device serves next to /events.
@@ -229,14 +262,22 @@ async function fakeServer(control) {
     }
     const body = new ReadableStream({
       start(controller) {
-        const send = (bytes) => { try { controller.enqueue(bytes); } catch { /* already closed */ } };
-        listeners.add(send);
-        if (mode !== 'silent') send(enc.encode(': connected\n\n'));
-        const drop = () => {
-          listeners.delete(send);
-          try { controller.close(); } catch { /* already closed */ }
+        const listener = {
+          send: (text) => controller.enqueue(enc.encode(text)),
+          drop: () => {
+            if (listeners.delete(listener)) controller.close();
+          },
         };
-        opts.signal?.addEventListener('abort', drop, { once: true });
+        listeners.add(listener);
+        opts.signal?.addEventListener('abort', listener.drop, { once: true });
+        const next = nextConnection;
+        nextConnection = null;
+        boot = next?.boot ?? boot;
+        const replay = next && target.searchParams.get('last') === String(next.after)
+          && target.searchParams.get('fixture') === '1';
+        if (!next?.noBoot) listener.send(`: boot ${boot}\r\n`);
+        listener.send(`: replay ${replay ? next.range.join('-') : '-'}\r\n\r\n`);
+        if (replay) for (const frame of next.frames) listener.send(sseFrame(frame));
       },
     });
     return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });

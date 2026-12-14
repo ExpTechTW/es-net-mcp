@@ -155,6 +155,81 @@ assert.equal(bin[54], 12, "2^12 = 4096");
 assert.equal(bin.readFloatBE(64), 1.0, "first Z sample");
 assert.ok(Math.abs(bin.readFloatBE(68) - 1.01) < 1e-5, "second Z sample");
 
+// ---- saved vibration candidates ----
+// A candidate is (first_row_id, last_row_id) + detector settings, so replay cuts
+// the event by rows rather than by timestamp: frames can share one timestamp.
+const rows = store.query({ fromMs: BASE, toMs: Date.now() + 60000, order: "asc" });
+assert.equal(rows.length, 3);
+const [firstRow, middleRow, lastRow] = rows.map(r => r.id);
+const detector = JSON.stringify({ kind: "vibration_candidate", method: "pga", threshold: 8 });
+const one = store.insertEvents([{
+  startAt: BASE, endAt: BASE + 1500, lastTriggeredAt: BASE + 1000,
+  firstRowId: firstRow, lastRowId: lastRow, detector,
+  triggeredFrames: 3, maxPga: 12, peakAt: new Date(BASE + 1000).toISOString(),
+  maxIntensity: 4.5, maxRatio: null,
+}]);
+assert.equal(one.saved, 1, "a new candidate is written");
+assert.equal(one.existing, 0);
+const saved = one.events[0];
+assert.equal(saved.kind, "vibration_candidate");
+assert.equal(saved.firstRowId, firstRow);
+assert.equal(saved.lastRowId, lastRow);
+assert.deepEqual(saved.detector, JSON.parse(detector));
+assert.equal(saved.durationMs, 1500);
+assert.equal(saved.lastTriggeredAt, new Date(BASE + 1000).toISOString());
+assert.equal(saved.maxRatio, undefined, "no ratio is omitted, not null");
+
+const twice = store.insertEvents([{
+  startAt: BASE, endAt: BASE + 1500, lastTriggeredAt: BASE + 1000,
+  firstRowId: firstRow, lastRowId: lastRow, detector,
+  triggeredFrames: 3, maxPga: 12, peakAt: new Date(BASE + 1000).toISOString(),
+  maxIntensity: 4.5, maxRatio: null,
+}]);
+assert.equal(twice.saved, 0, "the same rows with the same detector are not saved twice");
+assert.equal(twice.existing, 1);
+assert.equal(twice.events[0].eventId, saved.eventId, "the existing event is reported back");
+
+// Same rows, different detector settings: a different claim about the data, so a
+// separate record that keeps both interpretations addressable.
+const stricter = store.insertEvents([{
+  startAt: BASE, endAt: BASE + 1500, lastTriggeredAt: BASE + 1000,
+  firstRowId: firstRow, lastRowId: lastRow, detector: JSON.stringify({ kind: "vibration_candidate", method: "pga", threshold: 10 }),
+  triggeredFrames: 2, maxPga: 12, peakAt: new Date(BASE + 1000).toISOString(),
+  maxIntensity: 4.5, maxRatio: null,
+}]);
+assert.equal(stricter.saved, 1, "a different detector is a different event");
+
+const page1 = store.listEvents({ limit: 1 });
+assert.equal(page1.count, 1);
+assert.equal(page1.hasMore, true);
+assert.equal(page1.nextOffset, 1);
+const page2 = store.listEvents({ limit: 1, offset: page1.nextOffset });
+assert.equal(page2.count, 1);
+assert.equal(page2.hasMore, false, "two events total, so the second page ends the list");
+const ascending = store.listEvents({ order: "asc" });
+assert.equal(ascending.order, "asc");
+assert.equal(ascending.events.length, 2);
+
+assert.equal(store.getEvent({ eventId: 999999 }), null, "a missing id is null, not a throw at the store level");
+const detail = store.getEvent({ eventId: saved.eventId });
+assert.equal(detail.eventId, saved.eventId);
+
+const replay = store.replayEvent({ event: detail, limit: 2, includeWaveform: false });
+assert.equal(replay.historyStatus, "complete");
+assert.equal(replay.expectedFrames, lastRow - firstRow + 1);
+assert.equal(replay.retainedFrames, replay.expectedFrames);
+assert.equal(replay.count, 2);
+assert.equal(replay.hasMore, replay.expectedFrames > 2);
+assert.equal(replay.frames[0].id, firstRow, "replay starts at the first triggered frame");
+assert.equal(replay.frames[0].x, undefined, "waveform stays out unless asked for");
+
+const full = store.replayEvent({ event: detail, limit: 500, includeWaveform: true });
+assert.equal(full.count, replay.expectedFrames);
+assert.ok(Array.isArray(full.frames[0].x), "includeWaveform returns the stored samples");
+assert.equal(full.frames[0].count, full.frames[0].x.length);
+const ids = full.frames.map(f => f.id);
+assert.deepEqual(ids, [...ids].sort((a, b) => a - b), "frames come back in receive order");
+
 store.close();
 store.close(); // idempotent
 
@@ -167,6 +242,28 @@ again.close();
 const off = openStoreSafe({ dbPath: path.join(dir, "nested", "deep", "x.db") });
 assert.equal(off.enabled, true, "creates nested dirs");
 off.close();
+
+// An event whose frames aged out must report missing history instead of throwing
+// or silently returning a short window: the candidate outlives the frames.
+const aged = openStoreSafe({ dbPath: path.join(dir, "aged.db"), retentionDays: 7 });
+aged.insertFrame(mkFrame(1, 1));
+aged.flush();
+const agedRow = aged.query({ fromMs: 0, toMs: Date.now() + 60000 })[0];
+const agedEvent = aged.insertEvents([{
+  startAt: agedRow.receivedAt, endAt: agedRow.receivedAt + 500, lastTriggeredAt: agedRow.receivedAt,
+  firstRowId: agedRow.id, lastRowId: agedRow.id,
+  detector: JSON.stringify({ kind: "vibration_candidate", method: "pga", threshold: 1 }),
+  triggeredFrames: 1, maxPga: agedRow.pga, peakAt: agedRow.tsIso, maxIntensity: null, maxRatio: null,
+}]).events[0];
+assert.equal(aged.replayEvent({ event: agedEvent }).historyStatus, "complete");
+aged.prune(0.000001); // a window far shorter than the frame's age ages it out
+assert.equal(aged.stats().frames, 0, "retention removed the frame");
+const gone = aged.replayEvent({ event: agedEvent });
+assert.equal(gone.historyStatus, "missing", "an aged-out event reports missing history");
+assert.equal(gone.retainedFrames, 0);
+assert.equal(gone.count, 0);
+assert.equal(aged.getEvent({ eventId: agedEvent.eventId }).eventId, agedEvent.eventId, "the candidate itself survives retention");
+aged.close();
 
 try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch { /* windows may hold WAL briefly */ }
 console.log("OK db tests");

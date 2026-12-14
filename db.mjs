@@ -59,6 +59,29 @@ CREATE TABLE IF NOT EXISTS net_log (
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 `;
 
+// Saved vibration candidates. Kept separate from SCHEMA because it references
+// frames(id) bounds rather than owning any waveform: a candidate is a pair of
+// row ids plus the detector settings that produced it.
+export const EVENTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS events (
+  id                INTEGER PRIMARY KEY,
+  start_at          INTEGER NOT NULL, -- receive time of the first triggered frame
+  end_at            INTEGER NOT NULL, -- exclusive end of the candidate window
+  last_triggered_at INTEGER NOT NULL, -- receive time of the last triggered frame
+  first_row_id      INTEGER NOT NULL, -- frames.id of the first triggered frame
+  last_row_id       INTEGER NOT NULL, -- frames.id of the last triggered frame
+  detector          TEXT    NOT NULL,
+  triggered_frames  INTEGER NOT NULL,
+  max_pga           REAL    NOT NULL,
+  peak_at           TEXT    NOT NULL,
+  max_intensity     REAL,
+  max_ratio         REAL,
+  saved_at          INTEGER NOT NULL,
+  UNIQUE (first_row_id, last_row_id, detector)
+);
+CREATE INDEX IF NOT EXISTS ix_events_start ON events(start_at);
+`;
+
 export function defaultDbPath() {
   const home = os.homedir();
   if (process.platform === "win32") {
@@ -129,6 +152,7 @@ function timeRange(fromMs, toMs, timeField) {
   return { from, to, column: timeField === 'device' ? 'ts' : 'recv_at' };
 }
 const summaryColumns = 'id,ts,recv_at,frame_id,n,intensity,a,pga,rms_x,rms_y,rms_z,pk_x,pk_y,pk_z,online,err';
+const EVENT_FRAME_COLUMNS = 'id,ts,recv_at,n,intensity,pga,rms_x,rms_y,rms_z,pk_x,pk_y,pk_z,online,err';
 
 const mapFrame = (r, includeWaveform) => {
   const out = {
@@ -233,6 +257,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     db.exec("PRAGMA synchronous=NORMAL;");
     db.exec("PRAGMA busy_timeout=3000;");
     db.exec(SCHEMA);
+    db.exec(EVENTS_SCHEMA);
 
     // The v3 status columns were added after the first release, so a database
     // created earlier needs them APPENDED; CREATE TABLE IF NOT EXISTS will not
@@ -254,6 +279,21 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     const stInsertIdentity = db.prepare(`INSERT OR REPLACE INTO net_log
       (ts, ssid, bssid, ip, gateway, netmask, dns, auth, phy, tx_dbm, disconnects, last_reason, hostname, chip_id, model, fw)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    const stInsertEvent = db.prepare(`INSERT INTO events
+      (start_at, end_at, last_triggered_at, first_row_id, last_row_id, detector, triggered_frames,
+       max_pga, peak_at, max_intensity, max_ratio, saved_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
+    const stEventIdentity = db.prepare('SELECT * FROM events WHERE first_row_id = ? AND last_row_id = ? AND detector = ?');
+    const stEventById = db.prepare('SELECT * FROM events WHERE id = ?');
+    const stEventPageDesc = db.prepare('SELECT * FROM events ORDER BY start_at DESC, id DESC LIMIT ? OFFSET ?');
+    const stEventPageAsc = db.prepare('SELECT * FROM events ORDER BY start_at ASC, id ASC LIMIT ? OFFSET ?');
+    const stEventReplay = db.prepare(`SELECT ${EVENT_FRAME_COLUMNS} FROM frames
+      WHERE id BETWEEN ? AND ? ORDER BY recv_at, id LIMIT ? OFFSET ?`);
+    const stEventReplayWave = db.prepare(`SELECT ${EVENT_FRAME_COLUMNS},wav FROM frames
+      WHERE id BETWEEN ? AND ? ORDER BY recv_at, id LIMIT ? OFFSET ?`);
+    const stEventReplayCount = db.prepare('SELECT COUNT(*) AS c FROM frames WHERE id BETWEEN ? AND ?');
+    const stEventFirstRow = db.prepare('SELECT id FROM frames WHERE id = ?');
+    const stEventLastRow = db.prepare('SELECT id FROM frames WHERE id = ?');
 
     let queue = [];
     let lastFlush = 0;
@@ -398,6 +438,105 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
 
     // Opt-in: only written when the user explicitly enables identity logging.
     // Holds the network/device identifiers that the redacted project omits by default.
+    // ---- saved vibration candidates ----
+    // A candidate is a pair of frame row ids plus the detector settings, so the
+    // identity key is (first,last,detector): rescanning with the same settings is
+    // a no-op, while a different threshold over the same rows is a new event.
+    const mapEventRow = (row) => {
+      if (!row) return null;
+      let detector = {};
+      try { detector = JSON.parse(row.detector); } catch { /* keep {} */ }
+      return {
+        eventId: row.id,
+        kind: 'vibration_candidate',
+        detector,
+        start: new Date(row.start_at).toISOString(),
+        end: new Date(row.end_at).toISOString(),
+        durationMs: row.end_at - row.start_at,
+        lastTriggeredAt: new Date(row.last_triggered_at).toISOString(),
+        firstRowId: row.first_row_id,
+        lastRowId: row.last_row_id,
+        triggeredFrames: row.triggered_frames,
+        maxPga: row.max_pga,
+        peakAt: row.peak_at,
+        maxIntensity: row.max_intensity,
+        ...(row.max_ratio == null ? {} : { maxRatio: row.max_ratio }),
+        savedAt: new Date(row.saved_at).toISOString(),
+      };
+    };
+
+    const insertEvents = (records) => {
+      if (!records || !records.length) return { saved: 0, existing: 0, events: [] };
+      const savedAt = Date.now();
+      let saved = 0, existing = 0;
+      const events = [];
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const r of records) {
+          const found = stEventIdentity.get(r.firstRowId, r.lastRowId, r.detector);
+          if (found) { existing++; events.push(mapEventRow(found)); continue; }
+          const info = stInsertEvent.run(
+            r.startAt, r.endAt, r.lastTriggeredAt ?? r.startAt, r.firstRowId, r.lastRowId, r.detector,
+            r.triggeredFrames, r.maxPga, r.peakAt, r.maxIntensity ?? null,
+            r.maxRatio ?? null, savedAt,
+          );
+          saved++;
+          events.push(mapEventRow(stEventById.get(info.lastInsertRowid)));
+        }
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        throw e;
+      }
+      return { saved, existing, events };
+    };
+
+    const listEvents = ({ limit = 50, offset = 0, order = 'desc' } = {}) => {
+      flush();
+      const lim = Math.min(Math.max(Number(limit) || 50, 1), 500);
+      const off = Math.max(Number(offset) || 0, 0);
+      const asc = String(order).toLowerCase() === 'asc';
+      const rows = (asc ? stEventPageAsc : stEventPageDesc).all(lim + 1, off);
+      const hasMore = rows.length > lim;
+      const page = hasMore ? rows.slice(0, lim) : rows;
+      return {
+        count: page.length, limit: lim, offset: off, order: asc ? 'asc' : 'desc',
+        hasMore, nextOffset: hasMore ? off + lim : null,
+        events: page.map(mapEventRow),
+      };
+    };
+
+    const getEvent = ({ eventId }) => {
+      flush();
+      const row = stEventById.get(eventId);
+      return row ? mapEventRow(row) : null;
+    };
+
+    // Row ids are the authority for the span: frames can share a timestamp, so a
+    // time range alone would cut the event in a different place on another day.
+    const replayEvent = ({ event, limit = 100, offset = 0, includeWaveform = false }) => {
+      flush();
+      const lim = Math.min(Math.max(Number(limit) || 100, 1), 500);
+      const off = Math.max(Number(offset) || 0, 0);
+      const first = stEventFirstRow.get(event.firstRowId);
+      const last = stEventLastRow.get(event.lastRowId);
+      const expected = event.lastRowId - event.firstRowId + 1;
+      const retained = Number(stEventReplayCount.get(event.firstRowId, event.lastRowId).c || 0);
+      const historyStatus = !retained ? 'missing' : (retained < expected ? 'partial' : 'complete');
+      const stmt = includeWaveform ? stEventReplayWave : stEventReplay;
+      const rows = stmt.all(event.firstRowId, event.lastRowId, lim + 1, off);
+      const hasMore = rows.length > lim;
+      const page = hasMore ? rows.slice(0, lim) : rows;
+      return {
+        event, historyStatus,
+        firstRowPresent: !!first, lastRowPresent: !!last,
+        retainedFrames: retained, expectedFrames: expected,
+        count: page.length, limit: lim, offset: off,
+        hasMore, nextOffset: hasMore ? off + lim : null,
+        frames: page.map(r => mapFrame(r, includeWaveform)),
+      };
+    };
+
     const insertIdentity = (st, info) => {
       if (closed || !st) return;
       const minute = Math.floor(Date.now() / 60000) * 60000;
@@ -458,7 +597,13 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       return w;
     };
     const runAnalysis = (name, args = {}) => {
-      const options = name === 'export_history' ? args : analysisOptions(name, args);
+      // Internal plumbing: a caller that will persist the candidates needs exact
+      // row bounds, but row ids are not part of the public tool schema, so the
+      // flag is taken out before validation and put back on the result options.
+      const rowIds = name === 'detect_events' && args && args.eventRowIds === true;
+      const clean = rowIds ? (({ eventRowIds, ...rest }) => rest)(args) : args;
+      const options = name === 'export_history' ? clean : analysisOptions(name, clean);
+      if (rowIds) options.eventRowIds = true;
       // The forecast needs the file path and the configured retention, which
       // only the store knows; the worker receives them with the job.
       if (name === 'get_storage_forecast') { options.file = file; options.retentionDays = retentionDays; }
@@ -492,6 +637,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       enabled: true, path: file, engine: "sqlite (node:sqlite)",
       identity: !!identity,
       insertFrame, insertStatus, insertIdentity, latestIdentity, flush, query, stats, prune, trendPoints,
+      insertEvents, listEvents, getEvent, replayEvent,
       export: options => { flush(); return exportRows(db,options); }, runAnalysis, close,
     };
   } catch (e) {

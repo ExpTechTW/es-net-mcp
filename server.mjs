@@ -24,6 +24,7 @@ import { decodeFrame, intensityBucket, redact, maskId, maskIp } from "./decode.m
 import { buildDashboard, waveStats as waveStatsLocal, intensityHistory as intensityHistoryLocal, authLabel, phyLabel, reasonLabel, rssiLevel, taskStateLabel, transportLabel } from "./dashboard.mjs";
 import { openStoreSafe, defaultDbPath } from "./db.mjs";
 import { ANALYSIS_TOOLS } from './analysis.mjs';
+import { EVENT_TOOLS, callEventTool } from './events.mjs';
 import { loadConfig, validateArgs } from './config.mjs';
 
 const VERSION = (() => {
@@ -77,7 +78,8 @@ const CLI = parseArgs(process.argv.slice(2));
 // --help / --version must not touch stdout JSON-RPC stream: print to stderr and exit before connecting.
 if (CLI.help || CLI.h) {
   process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
-  process.stderr.write(`Analysis: ${ANALYSIS_TOOLS.map(t => t.name).join(', ')}\n`);
+process.stderr.write(`Analysis: ${ANALYSIS_TOOLS.map(t => t.name).join(', ')}\n`);
+process.stderr.write(`Events: ${EVENT_TOOLS.map(t => t.name).join(', ')}\n`);
   process.stderr.write('--config <file>  JSON settings (CLI > environment > file)\n');
   process.exit(0);
 }
@@ -214,7 +216,9 @@ const state = {
   lastByteAt: null,    // Date.now() of the last SSE chunk (stall watchdog)
   history: [],         // decoded data frames (ring, capped)
   dataSeq: 0,          // monotonic unique-frame counter (ring index wraps, this does not)
-  recentKeys: new Set(), // device ts + frame id of recent frames, to drop reconnect replays
+  recentKeys: new Set(), // recent device boot, timestamp and frame id combinations
+  resumeCursors: new Map(),
+  resume: { requests: 0, recoveredFrames: 0, skippedIds: 0, bootChanges: 0, requestedAfter: null, advertisedRange: null },
   stalls: 0,
   counts: { info: 0, status: 0, data: 0, errors: 0, duplicates: 0 },
   abort: null,
@@ -260,7 +264,67 @@ function noteError(scope, err) {
   process.stderr.write(`[es-net-mcp] ${state.lastError}\n`);
 }
 
-function handleFrame(eventName, id, dataB64) {
+function frameId(value) {
+  const id = /^\d+$/.test(value ?? '') ? Number(value) : NaN;
+  return Number.isSafeInteger(id) ? id : null;
+}
+
+function beginResume(url) {
+  const saved = state.resumeCursors.get(url);
+  const requestedAfter = saved?.lastFrameId ?? null;
+  const requestUrl = new URL(url);
+  if (requestedAfter !== null) {
+    requestUrl.searchParams.set('last', requestedAfter);
+    state.resume.requests++;
+  }
+  state.resume.requestedAfter = requestedAfter;
+  state.resume.advertisedRange = null;
+  // A connection without a ": boot" comment is not evidence of a reboot, so the
+  // cursor from the previous connection is kept until a new boot id says otherwise.
+  return { url, requestUrl, requestedAfter, requestedBoot: saved?.boot ?? null, cursor: saved ?? null, hasData: false };
+}
+
+function resumeComment(session, line) {
+  const boot = /^:\s*boot\s+([\w-]{1,128})\s*$/.exec(line);
+  if (boot) {
+    const previous = state.resumeCursors.get(session.url);
+    if (previous?.boot === boot[1]) {
+      session.cursor = previous;
+    } else {
+      if (previous?.boot != null) {
+        state.resume.bootChanges++;
+        state.resume.advertisedRange = null;
+      }
+      // Keep the id continuity when the first boot id arrives after data already
+      // flowed without one; only a real boot change starts the cursor over.
+      session.cursor = { boot: boot[1], lastFrameId: previous?.boot == null ? previous?.lastFrameId ?? null : null };
+      state.resumeCursors.set(session.url, session.cursor);
+    }
+    return;
+  }
+  const replay = /^:\s*replay\s+(\d+)-(\d+)\s*$/.exec(line);
+  if (!replay || session.requestedAfter === null || session.requestedBoot === null
+    || session.cursor?.boot !== session.requestedBoot) return;
+  const from = frameId(replay[1]), to = frameId(replay[2]);
+  if (from !== null && to !== null && from <= to && to > session.requestedAfter) {
+    state.resume.advertisedRange = { from: Math.max(from, session.requestedAfter + 1), to };
+  }
+}
+
+function acceptResumeFrame(session, id) {
+  if (id === null) return;
+  const cursor = session.cursor ??= { boot: null, lastFrameId: null };
+  if (!state.resumeCursors.has(session.url)) state.resumeCursors.set(session.url, cursor);
+  const last = cursor.lastFrameId;
+  if (last !== null && id <= last) return;
+  session.hasData = true;
+  if (last !== null) state.resume.skippedIds += id - last - 1;
+  cursor.lastFrameId = id;
+  const replay = state.resume.advertisedRange;
+  if (replay && id >= replay.from && id <= replay.to) state.resume.recoveredFrames++;
+}
+
+function handleFrame(eventName, id, dataB64, session) {
   let bytes;
   try { bytes = Buffer.from(dataB64, "base64"); } catch (e) { noteError("base64", e); return; }
   try {
@@ -273,10 +337,10 @@ function handleFrame(eventName, id, dataB64) {
       if (store.enabled) store.insertStatus(decoded);
       if (store.enabled && store.identity) store.insertIdentity(decoded, state.info);
     } else if (decoded.kind === "data") {
-      decoded.frameId = id != null && id !== '' && Number.isSafeInteger(Number(id)) ? Number(id) : null;
+      decoded.frameId = frameId(id);
       decoded.receivedAt = Date.now();
       // After a reconnect the device replays its backlog; keep each frame once.
-      const key = decoded.frameId == null ? null : `${decoded.ts}|${decoded.frameId}`;
+      const key = decoded.frameId == null ? null : `${session.cursor?.boot ?? ''}|${decoded.ts}|${decoded.frameId}`;
       if (key) {
         if (state.recentKeys.has(key)) { state.counts.duplicates++; return; }
         state.recentKeys.add(key);
@@ -288,6 +352,7 @@ function handleFrame(eventName, id, dataB64) {
       for (const accept of state.collectors) accept(decoded);
       if (state.history.length > HISTORY_CAP) state.history.splice(0, state.history.length - HISTORY_CAP);
       if (store.enabled) store.insertFrame(decoded);
+      acceptResumeFrame(session, decoded.frameId);
     }
   } catch (e) {
     noteError(`decode ${eventName}#${id}`, e);
@@ -295,7 +360,6 @@ function handleFrame(eventName, id, dataB64) {
 }
 
 async function connectLoop() {
-  // eslint-disable-next-line no-constant-condition
   while (!state.shuttingDown) {
     const ctrl = new AbortController();
     state.abort = ctrl;
@@ -306,8 +370,9 @@ async function connectLoop() {
       ctrl.abort();
     }, STALL_MS);
     const url = DEVICE_URLS[state.urlIndex % DEVICE_URLS.length];
+    const session = beginResume(url);
     try {
-      const res = await fetch(url, {
+      const res = await fetch(session.requestUrl, {
         headers: { Accept: "text/event-stream" },
         signal: ctrl.signal,
       });
@@ -331,7 +396,7 @@ async function connectLoop() {
       let buf = "";
       let ev = "message", id = null, dataLines = [];
       const flush = () => {
-        if (dataLines.length) handleFrame(ev, id, dataLines.join(""));
+        if (dataLines.length) handleFrame(ev, id, dataLines.join(""), session);
         ev = "message"; id = null; dataLines = [];
       };
       while (true) {
@@ -349,7 +414,7 @@ async function connectLoop() {
           const line = buf.slice(0, idx).replace(/\r$/, "");
           buf = buf.slice(idx + 1);
           if (line === "") { flush(); continue; }
-          if (line.startsWith(":")) continue;
+          if (line.startsWith(":")) { resumeComment(session, line); continue; }
           const colon = line.indexOf(":");
           if (colon < 0) continue;
           const key = line.slice(0, colon);
@@ -367,9 +432,11 @@ async function connectLoop() {
       throw new Error("stream closed by device");
     } catch (e) {
       clearTimeout(watchdog);
+      ctrl.abort();
       state.connected = false;
       if (state.shuttingDown) return;
-      state.urlIndex = (state.urlIndex + 1) % DEVICE_URLS.length;
+      // Give the device that sent these frames one chance to replay before trying a fallback.
+      if (!session.hasData) state.urlIndex = (state.urlIndex + 1) % DEVICE_URLS.length;
       const nextUrl = DEVICE_URLS[state.urlIndex];
       noteError(`connection ${displayUrl(url)}`, stalled ? `No new data for ${STALL_MS} ms` : e);
       if (DEVICE_URLS.length > 1) {
@@ -587,6 +654,7 @@ const TOOLS = [
     },
   },
   ...ANALYSIS_TOOLS,
+  ...EVENT_TOOLS,
 ];
 
 async function callTool(name, args) {
@@ -595,6 +663,9 @@ async function callTool(name, args) {
   validateArgs(tool.inputSchema, args);
   if (ANALYSIS_TOOLS.some(t => t.name === name)) {
     return store.enabled ? store.runAnalysis(name, args) : storeDisabled();
+  }
+  if (EVENT_TOOLS.some(t => t.name === name)) {
+    return store.enabled ? callEventTool(name, store, args) : storeDisabled();
   }
   switch (name) {
     case "get_device_info": {
@@ -674,6 +745,7 @@ async function callTool(name, args) {
         historyFrames: state.history.length,
         historyCap: HISTORY_CAP, stalls: state.stalls, stallMs: STALL_MS,
         reconnects: state.stream.reconnects, lastByteAgeMs: state.lastByteAt ? Date.now() - state.lastByteAt : null,
+        resume: { ...state.resume, lastFrameId: state.resumeCursors.get(state.activeUrl)?.lastFrameId ?? null },
         lastStatusAgeMs: state.statusAt ? Date.now() - state.statusAt : null,
         lastDataAgeMs: state.latestDataAt ? Date.now() - state.latestDataAt : null,
         hasInfo: !!state.info,

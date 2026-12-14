@@ -5,11 +5,16 @@ import path from 'node:path';
 import { Worker, isMainThread } from 'node:worker_threads';
 import { openStoreSafe, SQLITE_AVAILABLE } from './db.mjs';
 import { ANALYSIS_TOOLS, analysisOptions } from './analysis.mjs';
+import { EVENT_TOOLS } from './events.mjs';
 
-const names = ['get_history_stats', 'get_history_trend', 'query_status_history', 'check_data_quality',
+// The tools this file imports directly. server.mjs also spreads EVENT_TOOLS, so
+// the full tool list is asserted as a superset where the server is exercised.
+const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_history', 'check_data_quality',
   'get_health_report', 'get_noise_baseline', 'detect_events', 'get_spectrum', 'get_band_energy',
   'get_event_detail', 'get_event_comparison', 'get_storage_forecast', 'get_sensor_uptime_analysis',
   'get_waveform_summary', 'get_polarization', 'get_daily_report'];
+const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event'];
+const names = [...analysisNames, ...eventNames];
 const date = '2025-01-01';
 const start = Date.parse(`${date}T00:00:00+08:00`);
 const range = { from: start, to: start + 120000 };
@@ -25,36 +30,38 @@ async function exerciseServer(file) {
     argv: file ? ['--db', file, '--db-retention-days', '0'] : ['--no-db'],
   });
   let buffer = '';
-  const argsFor = name => name === 'get_daily_report' ? { date }
-    : name === 'get_event_comparison' ? { ...range, compareFrom: start + 60000 } : range;
-  const calls = names.map(name => ({ method: 'tools/call', params: { name, arguments: argsFor(name) } }));
-  const requests = [{ method: 'tools/list' }, ...calls];
-  if (file) requests.push({ method: 'tools/call', params: { name: 'detect_events', arguments: { threshold: -1 } } });
-  const replies = new Map();
-  let timer;
+  const waiters = new Map();
+  let nextId = 0;
+  server.stdout.setEncoding('utf8');
+  server.on('error', (e) => { for (const w of waiters.values()) w.reject(e); waiters.clear(); });
+  server.stderr.resume();
+  server.stdout.on('data', chunk => {
+    buffer += chunk;
+    const lines = buffer.split('\n');
+    buffer = lines.pop();
+    for (const line of lines) {
+      const { id, result } = JSON.parse(line);
+      const waiter = waiters.get(id);
+      if (waiter) { waiters.delete(id); waiter.resolve(result); }
+    }
+  });
+  // Requests are handled concurrently by the server, so anything that depends on
+  // an earlier call (save then read) has to be awaited rather than pipelined.
+  const rpc = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => { waiters.delete(id); reject(new Error(`RPC timeout: ${method}`)); }, 20000);
+    waiters.set(id, { resolve: (r) => { clearTimeout(timer); resolve(r); }, reject });
+    server.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+  const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
-    await new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(`RPC timeout after ${replies.size} replies`)), 20000);
-      server.on('error', reject);
-      server.stderr.resume();
-      server.stdout.setEncoding('utf8');
-      server.stdout.on('data', chunk => {
-        buffer += chunk;
-        const lines = buffer.split('\n');
-        buffer = lines.pop();
-        for (const line of lines) {
-          const { id, result } = JSON.parse(line);
-          replies.set(id, result);
-        }
-        if (replies.size === requests.length) resolve();
-      });
-      server.stdin.write(requests.map((r, id) => JSON.stringify({ jsonrpc: '2.0', id, ...r })).join('\n') + '\n');
-    });
-    const tools = replies.get(0).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 31);
-    for (const [i, name] of names.entries()) {
+    const tools = (await rpc('tools/list')).tools.map(t => t.name);
+    assert.equal(new Set(tools).size, 35);
+    const argsFor = name => name === 'get_daily_report' ? { date }
+      : name === 'get_event_comparison' ? { ...range, compareFrom: start + 60000 } : range;
+    for (const name of analysisNames) {
       assert.ok(tools.includes(name));
-      const result = replies.get(i + 1);
+      const result = await tool(name, argsFor(name));
       assert.ok(!result.isError, result.content[0].text);
       const data = result.structuredContent;
       assert.deepEqual(JSON.parse(result.content[0].text), data);
@@ -62,17 +69,48 @@ async function exerciseServer(file) {
       else assert.equal(data.from, new Date(start).toISOString());
       assert.doesNotMatch(JSON.stringify(data), /private-ssid|chipId|hostname|bssid/i);
     }
+    for (const name of eventNames) assert.ok(tools.includes(name), `${name} must be advertised`);
     if (file) {
-      assert.equal(replies.get(3).structuredContent.count, 2); // query_status_history, [start, start + 120s)
+      assert.equal((await tool('query_status_history', range)).structuredContent.count, 2); // [start, start + 120s)
       // The file path must survive the worker boundary or disk figures vanish.
-      const forecast = replies.get(12).structuredContent;
+      const forecast = (await tool('get_storage_forecast', {})).structuredContent;
       assert.ok(forecast.dbBytes > 0);
       assert.ok(forecast.disk && forecast.disk.freeBytes > 0, JSON.stringify(forecast.disk));
       assert.equal(forecast.frames, 10);
-      assert.equal(replies.get(16).structuredContent.detection.count, 3); // get_daily_report, full local day
-      assert.equal(replies.get(17).isError, true);
+      assert.equal((await tool('get_daily_report', { date })).structuredContent.detection.count, 3);
+      assert.equal((await tool('detect_events', { threshold: -1 })).isError, true);
+      // Events: saving a scan makes its candidates addressable, and replay reads
+      // the exact rows the detector picked rather than a timestamp window.
+      const saved = await tool('save_events', { ...range, threshold: 8 });
+      assert.ok(!saved.isError, saved.content[0].text);
+      // Two candidates: the 8 and 10 frames sit 1 s apart and merge, the 20 one
+      // stands alone after the gap.
+      assert.equal(saved.structuredContent.count, 2, 'the range scan finds two candidates');
+      assert.equal(saved.structuredContent.saved, 2);
+      const again = await tool('save_events', { ...range, threshold: 8 });
+      assert.equal(again.structuredContent.saved, 0, 'the same scan is not saved twice');
+      assert.equal(again.structuredContent.existing, 2);
+      const listed = (await tool('list_events', {})).structuredContent;
+      assert.equal(listed.count, 2);
+      assert.equal(listed.hasMore, false);
+      // Candidates are saved strongest first, so event 1 is the lone 20 and
+      // event 2 is the merged 8+10 pair; replay the pair to see more than one row.
+      const merged = listed.events.find(e => e.triggeredFrames === 2);
+      assert.ok(merged, 'the merged candidate is addressable');
+      const one = (await tool('get_event', { eventId: merged.eventId })).structuredContent;
+      assert.equal(one.eventId, merged.eventId);
+      assert.equal(typeof one.firstRowId, 'number');
+      assert.ok(one.firstRowId <= one.lastRowId);
+      assert.equal(one.detector.threshold, 8, 'the detector settings travel with the event');
+      const replay = (await tool('replay_event', { eventId: one.eventId, limit: 2 })).structuredContent;
+      assert.equal(replay.historyStatus, 'complete');
+      assert.equal(replay.count, 2);
+      assert.equal(replay.frames[0].id, one.firstRowId, 'replay starts at the first trigger');
+      const missing = await tool('get_event', { eventId: 99999 });
+      assert.equal(missing.isError, true, 'an unknown event id is an error, not an empty result');
+      assert.match(missing.content[0].text, /not found/);
     }
-  } finally { clearTimeout(timer); await server.terminate(); }
+  } finally { await server.terminate(); }
 }
 
 async function testHistory(file) {
@@ -407,7 +445,11 @@ if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
   await import('./server.mjs');
 } else {
-  assert.deepEqual(ANALYSIS_TOOLS.map(t => t.name), names);
+  assert.deepEqual(ANALYSIS_TOOLS.map(t => t.name), analysisNames);
+  assert.deepEqual(EVENT_TOOLS.map(t => t.name), ['save_events', 'list_events', 'get_event', 'replay_event']);
+  assert.deepEqual(EVENT_TOOLS.find(t => t.name === 'get_event').inputSchema.required, ['eventId']);
+  assert.equal(EVENT_TOOLS.find(t => t.name === 'replay_event').inputSchema.properties.includeWaveform.type, 'boolean');
+  assert.equal(EVENT_TOOLS.find(t => t.name === 'save_events').inputSchema.properties.save.default, true);
   assert.throws(() => analysisOptions('detect_events', { from: 2, to: 1 }), /precede/);
   assert.throws(() => analysisOptions('detect_events', { method: 'sta_lta', ltaFrames: 2 }), /STA\/LTA/);
   assert.throws(() => analysisOptions('get_daily_report', { date: '2025-02-29' }), /Invalid/);

@@ -318,8 +318,9 @@ function scan(db, o, detect) {
     const ratio = detector?.push(f.energy);
     if (detector ? ratio < o.ratio : f.pga < o.threshold) continue;
     if (event && t - event.last > o.frameMs + o.mergeGapMs) finish();
-    event ??= { start: t, triggeredFrames: 0, maxPga: f.pga, peakAt: iso(t), maxIntensity: null };
+    event ??= { start: t, triggeredFrames: 0, maxPga: f.pga, peakAt: iso(t), maxIntensity: null, firstId: f.id };
     event.last = t;
+    event.lastId = f.id;
     event.triggeredFrames++;
     if (detector) event.maxRatio = Math.max(event.maxRatio ?? 0, ratio);
     if (f.pga > event.maxPga) { event.maxPga = f.pga; event.peakAt = iso(t); }
@@ -336,9 +337,12 @@ function scan(db, o, detect) {
     kind: 'vibration_candidate', method: o.method, frameMs: o.frameMs, mergeGapMs: o.mergeGapMs,
     ...(detector ? { ratio: o.ratio, staFrames: o.staFrames, ltaFrames: o.ltaFrames } : { threshold: o.threshold }),
     minFrames: o.minFrames, count: eventCount, truncated: eventCount > events.length,
-    events: events.map(({ start, last, ...e }) => {
+    events: events.map(({ start, last, firstId, lastId, ...e }) => {
       const end = Math.min(last + o.frameMs, o.to);
-      return { start: iso(start), end: iso(end), durationMs: end - start, ...e };
+      // Callers that persist a candidate need exact row bounds: several frames can
+      // share one timestamp, so [start, end) alone cannot cut the event cleanly.
+      return { start: iso(start), end: iso(end), durationMs: end - start, ...e,
+        ...(o.eventRowIds ? { firstRowId: firstId, lastRowId: lastId } : {}) };
     }),
   };
   return { quality: q, detection };

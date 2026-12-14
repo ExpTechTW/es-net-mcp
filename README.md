@@ -190,7 +190,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 
 實測 `?last=14498` 回傳 `: replay 14499-14502`，補送這四幀後銜接即時資料。官方 client 據此統計補回、遺漏、重複及解碼失敗的幀。
 
-[`server.mjs`](./server.mjs) 目前跳過 SSE 註解，重連後以最近 512 筆資料去重。主動續傳需要在重連時帶上 `?last=`。
+[`server.mjs`](./server.mjs) 會解析這兩行註解：收到 `: boot` 就把游標綁到該開機識別碼，換了 boot 就重置（新開機的 id 會從頭來）；收到 `: replay <from>-<to>` 就記下裝置這次補送的範圍。重連時若同一端點已有游標，會自動帶上 `?last=<最後收到的 id>`，裝置先補送缺漏再銜接即時資料。曾經收到過資料的端點會優先重連（讓它有機會補送），真的沒有資料才換備援位址。
+
+去重鍵是 `boot|ts|frameId`，加上開機識別碼後，新開機重用相同 id 與時間戳的幀不會被誤刪。`get_connection_status` 的 `resume` 回報續傳狀況：`requests`（帶 `last` 的連線次數）、`recoveredFrames`（落在裝置補送範圍內、且是第一次收到的幀）、`skippedIds`（相鄰 id 之間沒收到的數量）、`bootChanges`、`requestedAfter`、`advertisedRange` 與 `lastFrameId`。
 
 ## 工具
 
@@ -212,7 +214,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_sensor_uptime_analysis` | 區間內的可用性：狀態分鐘覆蓋率、有效幀覆蓋率、重啟次數與斷線區段 |
 | `get_waveform_summary` | 把一段波形降採樣成每桶每軸的 min／max／RMS 包絡，畫長區間時不必傳輸每個樣本 |
 | `get_polarization` | 三軸頻譜極化：各頻段的直線度、平面性與主要運動的方位角／入射角 |
-| `get_connection_status` | SSE 連線狀態、錯誤、幀計數（URL/bootId 預設遮罩） |
+| `get_connection_status` | SSE 連線狀態、錯誤、幀計數（URL/bootId 預設遮罩）；`resume` 回報續傳請求、補回幀數、遺漏 id 數與 boot 變更 |
 | `get_dashboard` | **官網儀表板全部指標一次帶走**：頂部狀態、六個指標磚、波形 RMS/峰值、震度歷史（環不足時自動從 SQLite 補回，`historyCoverage` 標示來源與覆蓋率）、網路（auth/PHY/TX power/斷線原因）、系統（heap 細項/任務）、感測器與時間（傾斜/時鐘漂移/延遲）、電源與串流計數 |
 | `query_history` | 查本地 SQLite 歷史（重啟不消失）：時間區間內的每幀 intensity/PGA/RMS/峰值，可選帶原始 x/y/z 波形 |
 | `export_history` | 把歷史匯出成 CSV、JSONL 或 **miniSEED** 檔（回傳 `path`/`rows`/`bytes`）；未指定 `path` 時寫到系統暫存目錄的 `es-net-history-<毫秒時間戳>.<csv\|jsonl\|mseed>` |
@@ -226,11 +228,17 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_health_report` | 結合狀態歷史與資料品質，回傳 `level`、`warnings` 及判定依據 |
 | `get_noise_baseline` | 估計背景 PGA 與三軸合成 RMS 的分布，可用 `maxPga` 排除大幅振動 |
 | `detect_events` | 以 PGA 或 STA/LTA 找出振動候選事件，依峰值排序並合併鄰近觸發幀 |
+| `save_events` | 用 `detect_events` 的參數掃描一次並把候選存進 SQLite；同一組偵測設定重跑不會重複存（`save:false` 只試算）。存下的事件有 id，重啟後仍在 |
+| `list_events` | 列出已存事件，預設依開始時間新到舊；`limit` 最多 500，另有 `offset`、`hasMore`、`nextOffset` |
+| `get_event` | 取單一已存事件：偵測設定、起訖時間、涵蓋的幀列範圍、觸發幀數與峰值 |
+| `replay_event` | 依事件回放當初觸發的幀（由首列到末列），可帶波形；資料被保留期清掉時回報 `historyStatus` 為 `partial`／`missing` |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-以上 16 個工具均可用 `{}` 呼叫（`get_event_comparison` 另需 `compareFrom`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 的欄位（`ALTER TABLE ADD COLUMN`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒依序處理分析請求，單份報告使用同一份 SQLite 快照；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+以上 16 個工具均可用 `{}` 呼叫（`get_event_comparison` 另需 `compareFrom`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒依序處理分析請求，單份報告使用同一份 SQLite 快照；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+
+已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
 
 | 想查的內容 | 工具 | 參數範例 |
 |---|---|---|
@@ -247,6 +255,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 事件前後的能量與頻率差異 | `get_event_comparison` | `{"from":"2026-01-01T03:12:00+08:00","compareFrom":"2026-01-01T04:12:00+08:00","windowMs":60000}` |
 | 這顆硬碟還能錄多久 | `get_storage_forecast` | `{"days":7,"horizonDays":180}` |
 | 這週裝置與資料的可用率 | `get_sensor_uptime_analysis` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00"}` |
+| 把某段時間的振動候選存下來 | `save_events` | `{"from":"2026-01-01T03:00:00+08:00","to":"2026-01-01T04:00:00+08:00","threshold":8}` |
+| 已存事件的清單 | `list_events` | `{"limit":20}` |
+| 回放某個事件的波形 | `replay_event` | `{"eventId":3,"includeWaveform":true,"limit":40}` |
 | 把一段振動畫成波形圖 | `get_waveform_summary` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000,"buckets":240}` |
 | 這次振動是水平還是垂直、往哪個方向 | `get_polarization` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000,"bins":32}` |
 
@@ -354,6 +365,7 @@ npx（已發佈）或在地 `--prefix`，見 [`mcp-config.json`](./mcp-config.js
 - [`db.mjs`](./db.mjs) — 本地 SQLite 歷史（`node:sqlite`）：建表/批次寫入/查詢/匯出/保留期清理，模組缺失時自動降級為停用
 - [`mseed.mjs`](./mseed.mjs) — miniSEED v2.4 編碼器（4096-byte records、float32，三軸波形寫檔，零 npm 依賴）
 - [`analysis.mjs`](./analysis.mjs) 與 [`analysis-worker.mjs`](./analysis-worker.mjs) — 歷史分析工具定義、查詢、振動偵測與背景執行
+- [`events.mjs`](./events.mjs) — 已存振動候選的工具定義與回放介面（存進 SQLite 的 `events` 表，回放以幀列範圍為準）
 - [`config.mjs`](./config.mjs) — `--config` JSON 設定檔載入與 MCP 工具參數的 JSON-Schema 子集驗證
 - [`fixtures.mjs`](./fixtures.mjs) — 測試用 DATA 幀編碼器（對應 `decode.mjs` 的 Exp-Golomb 規則），可合成裝置串流
 - [`test-config.mjs`](./test-config.mjs) — 設定檔鍵值/型別/範圍與 `validateArgs` 的通過及錯誤案例
