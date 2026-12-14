@@ -235,8 +235,10 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `list_events` | 列出已存事件，預設依開始時間新到舊；`limit` 最多 500，另有 `offset`、`hasMore`、`nextOffset` |
 | `get_event` | 取單一已存事件：偵測設定、起訖時間、涵蓋的幀列範圍、觸發幀數與峰值 |
 | `replay_event` | 依事件回放當初觸發的幀（由首列到末列），可帶波形；資料被保留期清掉時回報 `historyStatus` 為 `partial`／`missing` |
-| `set_alert_rule` | 設定即時 PGA 警報規則：`threshold`、`cooldownMs`（預設 30000）、可選 `webhookUrl`；`enabled:false` 保留規則但停用，`clear:true` 移除規則 |
-| `get_alert_status` | 目前規則、累計觸發／被冷卻抑制次數、通知與 webhook 成功失敗計數、最後一次警報時間 |
+| `export_event` | 把單一事件寫成檔案：**miniSEED**（三軸波形，給 ObsPy／SeisComP）、CSV 或 JSONL；用的是事件的幀列範圍，所以內容與 `replay_event` 一致 |
+| `prune_events` | 刪除已存事件：`before`／`keepDays` 依時間，或 `eventIds` 指定；只刪事件紀錄，不動幀 |
+| `set_alert_rule` | 設定即時 PGA 警報規則：`threshold`、`cooldownMs`（預設 30000）、可選 `webhookUrl`；`capture:true` 會把觸發前後的視窗自動存成事件（`capturePreMs` 預設 10000、`capturePostMs` 預設 20000）；`enabled:false` 保留規則但停用，`clear:true` 移除規則 |
+| `get_alert_status` | 目前規則、累計觸發／被冷卻抑制次數、通知與 webhook 成功失敗計數、自動捕捉次數與 `lastCapture`、最後一次警報時間 |
 | `list_alerts` | 伺服器啟動後觸發的警報，最新在前，`limit`／`offset` 分頁 |
 | `clear_alerts` | 清掉已記錄的警報（規則與累計計數保留） |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
@@ -246,6 +248,8 @@ oled_sleep=1&buzz1=2&buzz2=4
 以上 17 個工具均可用 `{}` 呼叫（`get_event_comparison` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
+
+`export_event` 用同一個列範圍把事件寫成檔案：`mseed`（預設，4096-byte records、預設 50 Hz，可直接進 ObsPy／SeisComP）、`csv`（每幀一列摘要）或 `jsonl`（`includeWaveform: true` 時帶原始波形，否則只有摘要）。未指定 `path` 時寫到系統暫存目錄的 `es-net-event-<id>-<毫秒時間戳>.<格式>`，開檔用獨佔模式，所以既有檔案不會被覆蓋。事件被保留期清掉一部分時，匯出仍會成功，並在 `historyStatus` 標示實際匯出的完整度；幀若已被清光，會回報 `rows: 0`、`empty: true`、`path: null`，也不留下 0 位元組的空檔（空檔會被 ObsPy 之類的工具當成有效錄製）。`prune_events` 只刪事件紀錄（`before`／`keepDays`／`eventIds`），幀與狀態列不受影響，刪除前不會自動備份。
 
 | 想查的內容 | 工具 | 參數範例 |
 |---|---|---|
@@ -265,8 +269,11 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 把某段時間的振動候選存下來 | `save_events` | `{"from":"2026-01-01T03:00:00+08:00","to":"2026-01-01T04:00:00+08:00","threshold":8}` |
 | 已存事件的清單 | `list_events` | `{"limit":20}` |
 | 回放某個事件的波形 | `replay_event` | `{"eventId":3,"includeWaveform":true,"limit":40}` |
+| 把某個事件存成檔案給別人 | `export_event` | `{"eventId":3,"format":"mseed","path":"G:/tmp/es-3.mseed"}` |
+| 清掉 30 天前的事件紀錄 | `prune_events` | `{"keepDays":30}` |
 | 這批振動有沒有對上官方地震報告 | `match_earthquakes` | `{"from":"2026-01-01T03:00:00+08:00","to":"2026-01-01T04:00:00+08:00","threshold":8,"stationLat":25.03,"stationLon":121.56,"reports":[{"id":"CWA-1","time":"2026-01-01T03:12:10+08:00","magnitude":5.2,"lat":24.1,"lon":121.6}]}` |
 | PGA 超過 10 就在串流上通知我 | `set_alert_rule` | `{"threshold":10,"cooldownMs":60000}` |
+| PGA 超過 10 就通知我並自動留下紀錄 | `set_alert_rule` | `{"threshold":10,"capture":true}` |
 | 到目前為止發過幾次警報 | `get_alert_status` | `{}` |
 | 把一段振動畫成波形圖 | `get_waveform_summary` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000,"buckets":240}` |
 | 這次振動是水平還是垂直、往哪個方向 | `get_polarization` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000,"bins":32}` |
@@ -318,6 +325,8 @@ CSV 欄位固定為 `tsIso, receivedAtIso, frameId, count, intensity, a, pga, rm
 `set_alert_rule` 設好門檻後，每一幀 DATA 都會檢查三軸合成 PGA（與寫入資料庫的演算法相同）。超過門檻時：發出一次 MCP `notifications/message`（`level: warning`、`data.type: vibration_alert`，帶 `pga`、`intensity`、`frameId`、`deviceTs`），若有 `webhookUrl` 再 POST 同樣的 JSON（5 秒逾時，成功／失敗都計數），並存入記憶體清單（最多 200 筆）。`cooldownMs` 之內的重複觸發會被抑制並累計到 `counts.suppressed`；`counts.raised` 是累計觸發次數，`clear_alerts` 不會歸零它。規則與警報都只存在記憶體，伺服器重啟即消失；要長期保存請用 `save_events`。
 
 webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器不需要任何對外連線。
+
+`capture: true` 時，警報會額外在觸發處前後各留一段（`capturePreMs`／`capturePostMs`）自動存成事件：等到後段視窗的幀都寫進資料庫後，才用與 `save_events` 相同的偵測器掃描並存入 `events` 表。一次連續觸發只做一次捕捉（同一個冷卻期間內不重複），結果記在 `counts.captures`／`counts.captured`／`counts.captureErrors` 與 `lastCapture`。這件事需要啟用 SQLite，停用時會記錄成 `captureErrors`。擷取視窗用主機接收時間，所以裝置時鐘偏移不影響。
 
 **容量與可用性**
 

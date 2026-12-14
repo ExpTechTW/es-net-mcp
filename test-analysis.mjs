@@ -14,7 +14,7 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_event_detail', 'get_event_comparison', 'get_storage_forecast', 'get_sensor_uptime_analysis',
   'get_waveform_summary', 'get_polarization', 'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
-const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event'];
+const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
 const names = [...analysisNames, ...quakeNames, ...eventNames, ...alertNames];
 const date = '2025-01-01';
@@ -58,7 +58,7 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 40);
+    assert.equal(new Set(tools).size, 42);
     const argsFor = name => name === 'get_daily_report' ? { date }
       : name === 'match_earthquakes' ? { ...range, threshold: 8, reports: [{ id: 't', time: new Date(start + 500).toISOString(), magnitude: 4 }] }
       : name === 'get_event_comparison' ? { ...range, compareFrom: start + 60000 } : range;
@@ -128,6 +128,43 @@ async function exerciseServer(file) {
       const missing = await tool('get_event', { eventId: 99999 });
       assert.equal(missing.isError, true, 'an unknown event id is an error, not an empty result');
       assert.match(missing.content[0].text, /not found/);
+      // export_event writes the same row range the replay reads, and the file is
+      // what leaves the machine, so check the format on disk, not just the reply.
+      const csvPath = path.join(path.dirname(file), 'event.csv');
+      const csv = (await tool('export_event', { eventId: one.eventId, format: 'csv', path: csvPath })).structuredContent;
+      assert.equal(csv.format, 'csv');
+      assert.equal(csv.rows, replay.expectedFrames);
+      assert.equal(csv.bytes, fs.statSync(csvPath).size);
+      assert.match(fs.readFileSync(csvPath, 'utf8').split('\n')[0], /^tsIso,receivedAtIso/);
+      const mseedPath = path.join(path.dirname(file), 'event.mseed');
+      const mseed = (await tool('export_event', { eventId: one.eventId, format: 'mseed', path: mseedPath, sampleRate: 50 })).structuredContent;
+      assert.equal(mseed.rows, replay.expectedFrames);
+      assert.equal(mseed.records > 0, true);
+      assert.equal(mseed.channels.length, 3);
+      assert.equal(fs.statSync(mseedPath).size % 4096, 0, 'miniSEED records are 4096-byte blocks');
+      assert.equal(fs.statSync(mseedPath).size, mseed.bytes);
+      // JSONL is summary-only by default; the samples are a separate request.
+      const plainPath = path.join(path.dirname(file), 'event.jsonl');
+      const plain = (await tool('export_event', { eventId: one.eventId, format: 'jsonl', path: plainPath })).structuredContent;
+      // rms/peak also carry an "x" key, so check for the sample array itself.
+      const plainRow = JSON.parse(fs.readFileSync(plainPath, 'utf8').trim().split('\n')[0]);
+      assert.equal(Array.isArray(plainRow.x), false, 'JSONL omits the samples unless asked');
+      const wavePath = path.join(path.dirname(file), 'event-wave.jsonl');
+      const wave = (await tool('export_event', { eventId: one.eventId, format: 'jsonl', includeWaveform: true, path: wavePath })).structuredContent;
+      const waveRow = JSON.parse(fs.readFileSync(wavePath, 'utf8').trim().split('\n')[0]);
+      assert.equal(Array.isArray(waveRow.x), true);
+      assert.equal(waveRow.x.length, waveRow.count);
+      assert.ok(wave.bytes > plain.bytes, 'asking for the waveform makes the file bigger');
+      assert.equal(wave.rows, plain.rows);
+      // Pruning is explicit: an id that does not exist removes nothing, and the
+      // saved candidates survive until they are really asked for.
+      const gone = (await tool('prune_events', { eventIds: [999999] })).structuredContent;
+      assert.equal(gone.removed, 0);
+      assert.equal((await tool('list_events', {})).structuredContent.total, 2);
+      assert.equal((await tool('prune_events', { before: '2000-01-01' })).structuredContent.removed, 0);
+      assert.equal((await tool('prune_events', { eventIds: [one.eventId] })).structuredContent.removed, 1);
+      assert.equal((await tool('list_events', {})).structuredContent.total, 1);
+      assert.equal((await tool('get_event', { eventId: one.eventId })).isError, true, 'a pruned candidate is gone');
     }
   } finally { await server.terminate(); }
 }
@@ -547,7 +584,7 @@ if (!isMainThread) {
   await import('./server.mjs');
 } else {
   assert.deepEqual(ANALYSIS_TOOLS.map(t => t.name), [...analysisNames, ...quakeNames]);
-  assert.deepEqual(EVENT_TOOLS.map(t => t.name), ['save_events', 'list_events', 'get_event', 'replay_event']);
+  assert.deepEqual(EVENT_TOOLS.map(t => t.name), ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events']);
   assert.deepEqual(EVENT_TOOLS.find(t => t.name === 'get_event').inputSchema.required, ['eventId']);
   assert.equal(EVENT_TOOLS.find(t => t.name === 'replay_event').inputSchema.properties.includeWaveform.type, 'boolean');
   assert.equal(EVENT_TOOLS.find(t => t.name === 'save_events').inputSchema.properties.save.default, true);

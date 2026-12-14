@@ -22,10 +22,13 @@ export const ALERT_TOOLS = [
     threshold: { type: 'number', exclusiveMinimum: 0, description: 'PGA (stored XYZ vector units) at or above which an alert is raised.' },
     cooldownMs: { type: 'integer', minimum: 0, maximum: MAX_COOLDOWN_MS, description: 'Quiet period after an alert, default 30000.' },
     webhookUrl: { type: ['string', 'null'], description: 'Optional http(s) URL to POST each alert to.' },
+    capture: { type: 'boolean', description: 'true = after an alert, save the surrounding window as a candidate event so the record survives even when nobody asks for it.' },
+    capturePreMs: { type: 'integer', minimum: 1000, maximum: 300000, description: 'Frames kept before the alert when capturing, default 10000.' },
+    capturePostMs: { type: 'integer', minimum: 1000, maximum: 600000, description: 'Frames kept after the alert when capturing, default 20000.' },
     enabled: { type: 'boolean', description: 'false = keep the rule but stop alerting, default true.' },
     clear: { type: 'boolean', description: 'true = remove the rule and stop alerting.' },
   }),
-  tool('get_alert_status', 'Current alert rule, how many alerts fired, what was suppressed by the cooldown, and webhook delivery counters.', {}),
+  tool('get_alert_status', 'Current alert rule, how many alerts fired, what was suppressed by the cooldown, webhook delivery counters and how many automatic captures saved a candidate.', {}),
   tool('list_alerts', 'Alerts raised since the server started, newest first.', {
     limit: { type: 'integer', minimum: 1, maximum: MAX_ALERTS, description: 'Alerts per page, default 20.' },
     offset: { type: 'integer', minimum: 0, description: 'Rows to skip, default 0.' },
@@ -59,10 +62,12 @@ function framePga(frame) {
  * alerts.observe(frame) is called for every accepted DATA frame; notify and post
  * are injected so the server owns the transport and tests can watch both.
  */
-export function createAlerts({ notify = null, post = null, now = Date.now } = {}) {
+export function createAlerts({ notify = null, post = null, onAlert = null, now = Date.now } = {}) {
   let rule = null;
   const alerts = [];
-  const counts = { raised: 0, suppressed: 0, notified: 0, webhookOk: 0, webhookFailed: 0 };
+  const counts = { raised: 0, suppressed: 0, notified: 0, webhookOk: 0, webhookFailed: 0,
+    captures: 0, captured: 0, captureErrors: 0 };
+  let lastCapture = null;
   let lastAlertAt = null;
   let lastError = null;
 
@@ -72,8 +77,18 @@ export function createAlerts({ notify = null, post = null, now = Date.now } = {}
     counts: { ...counts },
     lastAlertAt: lastAlertAt === null ? null : new Date(lastAlertAt).toISOString(),
     lastError,
+    lastCapture,
     capacity: MAX_ALERTS,
   });
+
+  // Recording what a capture did stays here so the counters and the status view
+  // are one object, while the server owns the actual detection and write.
+  const recordCapture = (info) => {
+    lastCapture = { at: new Date(now()).toISOString(), ...info };
+    if (info.error) { counts.captureErrors++; lastError = `capture: ${info.error}`; return; }
+    counts.captures++;
+    counts.captured += Number(info.saved || 0);
+  };
 
   const observe = (frame) => {
     if (!rule || !rule.enabled || frame == null) return null;
@@ -105,12 +120,18 @@ export function createAlerts({ notify = null, post = null, now = Date.now } = {}
         .then(() => { counts.webhookOk++; })
         .catch((e) => { counts.webhookFailed++; lastError = `webhook: ${e && e.message || e}`; });
     }
+    if (rule.capture && onAlert) {
+      try { onAlert(alert, rule); }
+      catch (e) { counts.captureErrors++; lastError = `capture: ${e && e.message || e}`; }
+    }
     return alert;
   };
 
   return {
     observe,
     status,
+    recordCapture,
+    rule: () => rule,
     call(name, args = {}) {
       switch (name) {
         case 'set_alert_rule': {
@@ -128,8 +149,15 @@ export function createAlerts({ notify = null, post = null, now = Date.now } = {}
           }
           const webhookUrl = args.webhookUrl === undefined ? rule?.webhookUrl ?? null : requireUrl(args.webhookUrl);
           const enabled = args.enabled === undefined ? true : !!args.enabled;
+          const capture = args.capture === undefined ? rule?.capture ?? false : !!args.capture;
+          const capturePreMs = args.capturePreMs === undefined ? rule?.capturePreMs ?? 10000 : Number(args.capturePreMs);
+          const capturePostMs = args.capturePostMs === undefined ? rule?.capturePostMs ?? 20000 : Number(args.capturePostMs);
+          for (const [name, value, low, high] of [['capturePreMs', capturePreMs, 1000, 300000], ['capturePostMs', capturePostMs, 1000, 600000]]) {
+            if (!Number.isSafeInteger(value) || value < low || value > high) throw new Error(`${name} must be an integer between ${low} and ${high}`);
+          }
           const previous = rule;
-          rule = { threshold, cooldownMs, webhookUrl, enabled, updatedAt: new Date(now()).toISOString() };
+          rule = { threshold, cooldownMs, webhookUrl, enabled, capture, capturePreMs, capturePostMs,
+            updatedAt: new Date(now()).toISOString() };
           if (!enabled) lastAlertAt = null;
           return { rule, previous, changed: true };
         }

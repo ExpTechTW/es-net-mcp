@@ -24,7 +24,7 @@ import { decodeFrame, intensityBucket, redact, maskId, maskIp } from "./decode.m
 import { buildDashboard, waveStats as waveStatsLocal, intensityHistory as intensityHistoryLocal, authLabel, phyLabel, reasonLabel, rssiLevel, taskStateLabel, transportLabel } from "./dashboard.mjs";
 import { openStoreSafe, defaultDbPath } from "./db.mjs";
 import { ANALYSIS_TOOLS } from './analysis.mjs';
-import { EVENT_TOOLS, callEventTool } from './events.mjs';
+import { EVENT_TOOLS, callEventTool, saveEvents } from './events.mjs';
 import { ALERT_TOOLS, createAlerts } from './alerts.mjs';
 import { loadConfig, validateArgs } from './config.mjs';
 
@@ -224,6 +224,7 @@ function dbDisplayPath() {
 // the optional webhook lets a headless setup react without an MCP client.
 const alerts = createAlerts({
   notify: (params) => send({ jsonrpc: '2.0', method: 'notifications/message', params }),
+  onAlert: (alert) => scheduleCapture(alert),
   post: async (url, payload) => {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 5000);
@@ -234,6 +235,39 @@ const alerts = createAlerts({
     } finally { clearTimeout(timer); }
   },
 });
+
+// Automatic capture: when the rule asks for it, the window around an alert is
+// saved as a candidate so a shaking event is on record even if no client was
+// watching. One capture covers a whole burst, and it waits out the post window
+// so the frames after the trigger are already stored.
+let captureTimer = null;
+let capturePending = null;
+
+function scheduleCapture(alert) {
+  capturePending = alert;
+  if (captureTimer) return;
+  const rule = alerts.rule();
+  const waitMs = (rule?.capturePostMs ?? 20000) + 2000;
+  captureTimer = setTimeout(runCapture, waitMs);
+  captureTimer.unref?.();
+}
+
+async function runCapture() {
+  captureTimer = null;
+  const alert = capturePending;
+  capturePending = null;
+  const rule = alerts.rule();
+  if (!alert || !rule?.capture) return;
+  const from = alert.atMs - rule.capturePreMs;
+  const to = alert.atMs + rule.capturePostMs;
+  if (!store.enabled) { alerts.recordCapture({ from, to, error: storeDisabled().reason }); return; }
+  try {
+    const saved = await saveEvents(store, { from, to, threshold: rule.threshold });
+    alerts.recordCapture({ from, to, count: saved.count, saved: saved.saved, existing: saved.existing });
+  } catch (e) {
+    alerts.recordCapture({ from, to, error: (e && e.message) || String(e) });
+  }
+}
 
 // ---------------- SSE client ----------------
 const state = {

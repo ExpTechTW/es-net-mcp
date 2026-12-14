@@ -289,6 +289,44 @@ async function suite() {
     assert.equal(cleared.cleared, true);
     assert.equal((await callTool(rpc, 'get_alert_status')).rule, null);
 
+    // 10. Automatic capture: the alert rule can save the window around a trigger,
+    // so a shaking event is on record even when no client asked for it.
+    const captureRule = await callTool(rpc, 'set_alert_rule', {
+      threshold: 10, cooldownMs: 60000, capture: true, capturePreMs: 3000, capturePostMs: 1500,
+    });
+    assert.equal(captureRule.rule.capture, true);
+    assert.equal(captureRule.rule.capturePreMs, 3000);
+    await waitConnected(rpc);
+    let captureAttempt = 0;
+    await waitUntil(async () => {
+      captureAttempt++;
+      for (let i = 0; i < 3; i++) send({ type: 'push', ts: base + 200000 + captureAttempt * 10000 + i * 500, frameId: 500 + captureAttempt * 10 + i, amp: 20 });
+      const s = await callTool(rpc, 'get_alert_status');
+      return s.counts.raised >= 1 ? s : null;
+    }, 'capture alert never fired');
+    const captured = await waitUntil(async () => {
+      const s = await callTool(rpc, 'get_alert_status');
+      return s.counts.captures >= 1 ? s : null;
+    }, 'alert never captured an event');
+    assert.ok(captured.counts.captured >= 1, 'the capture must save at least one candidate');
+    assert.ok(captured.lastCapture.from && captured.lastCapture.to, 'the capture reports its window');
+    assert.equal(captured.counts.captureErrors, 0);
+
+    const saved = await callTool(rpc, 'list_events', {});
+    assert.ok(saved.total >= 1, 'the captured candidate is addressable');
+    const eventId = saved.events[0].eventId;
+    assert.equal(saved.events[0].kind, 'vibration_candidate');
+    const capturedReplay = await callTool(rpc, 'replay_event', { eventId, limit: 5 });
+    assert.equal(capturedReplay.historyStatus, 'complete');
+    assert.ok(capturedReplay.count >= 1);
+    const capturedExport = await callTool(rpc, 'export_event', { eventId, format: 'mseed', path: path.join(dir, 'captured.mseed') });
+    assert.ok(capturedExport.rows >= 1);
+    assert.equal(capturedExport.records >= 1, true);
+    assert.equal(capturedExport.channels.length, 3);
+    assert.ok(fs.statSync(capturedExport.path).size > 0);
+    assert.equal((await callTool(rpc, 'prune_events', { eventIds: [eventId] })).removed, 1);
+    assert.equal((await callTool(rpc, 'list_events', {})).total, saved.total - 1);
+
     console.log('OK live stream tests');
   } finally {
     worker.stdin.end();

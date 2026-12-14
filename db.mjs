@@ -309,6 +309,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
     const stEventIdentity = db.prepare('SELECT * FROM events WHERE first_row_id = ? AND last_row_id = ? AND detector = ?');
     const stEventById = db.prepare('SELECT * FROM events WHERE id = ?');
+    const stEventCount = db.prepare('SELECT COUNT(*) AS c FROM events');
     const stEventPageDesc = db.prepare('SELECT * FROM events ORDER BY start_at DESC, id DESC LIMIT ? OFFSET ?');
     const stEventPageAsc = db.prepare('SELECT * FROM events ORDER BY start_at ASC, id ASC LIMIT ? OFFSET ?');
     const stEventReplay = db.prepare(`SELECT ${EVENT_FRAME_COLUMNS} FROM frames
@@ -525,6 +526,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       const page = hasMore ? rows.slice(0, lim) : rows;
       return {
         count: page.length, limit: lim, offset: off, order: asc ? 'asc' : 'desc',
+        total: Number(stEventCount.get().c || 0),
         hasMore, nextOffset: hasMore ? off + lim : null,
         events: page.map(mapEventRow),
       };
@@ -534,6 +536,28 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       flush();
       const row = stEventById.get(eventId);
       return row ? mapEventRow(row) : null;
+    };
+
+    // Candidates are cheap to keep but not free: aging them out is a separate
+    // decision from pruning frames, because a candidate outlives its waveform.
+    const pruneEvents = ({ beforeMs = null, eventIds = null } = {}) => {
+      flush();
+      if (Array.isArray(eventIds) && eventIds.length) {
+        const stmt = db.prepare('DELETE FROM events WHERE id = ?');
+        let removed = 0;
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          for (const id of eventIds) removed += Number(stmt.run(id).changes || 0);
+          db.exec('COMMIT');
+        } catch (e) {
+          try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+          throw e;
+        }
+        return { removed };
+      }
+      if (beforeMs === null || !Number.isFinite(Number(beforeMs))) throw new Error('beforeMs or eventIds is required');
+      const info = db.prepare('DELETE FROM events WHERE start_at < ?').run(Number(beforeMs));
+      return { removed: Number(info.changes || 0) };
     };
 
     // Row ids are the authority for the span: frames can share a timestamp, so a
@@ -682,6 +706,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       identity: !!identity,
       insertFrame, insertStatus, insertIdentity, latestIdentity, flush, query, stats, prune, trendPoints,
       insertEvents, listEvents, getEvent, replayEvent,
+      pruneEvents,
       export: options => { flush(); return exportRows(db, { ...options, identity }); }, runAnalysis, close,
     };
   } catch (e) {

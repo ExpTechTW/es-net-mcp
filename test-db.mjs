@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { openStoreSafe, SQLITE_AVAILABLE, SQLITE_ERROR } from "./db.mjs";
+import { callEventTool } from "./events.mjs";
 
 if (!SQLITE_AVAILABLE) {
   console.log(`SKIP: node:sqlite unavailable (${SQLITE_ERROR}) — need Node >=22.5`);
@@ -213,6 +214,7 @@ assert.equal(page2.hasMore, false, "two events total, so the second page ends th
 const ascending = store.listEvents({ order: "asc" });
 assert.equal(ascending.order, "asc");
 assert.equal(ascending.events.length, 2);
+assert.equal(ascending.total, 2, "the list reports the whole table, not just the page");
 
 assert.equal(store.getEvent({ eventId: 999999 }), null, "a missing id is null, not a throw at the store level");
 const detail = store.getEvent({ eventId: saved.eventId });
@@ -233,6 +235,12 @@ assert.ok(Array.isArray(full.frames[0].x), "includeWaveform returns the stored s
 assert.equal(full.frames[0].count, full.frames[0].x.length);
 const ids = full.frames.map(f => f.id);
 assert.deepEqual(ids, [...ids].sort((a, b) => a - b), "frames come back in receive order");
+
+// Pruning candidates is separate from pruning frames: the row range is untouched.
+assert.equal(store.pruneEvents({ beforeMs: 0 }).removed, 0, "nothing is older than the beginning of time");
+assert.equal(store.pruneEvents({ beforeMs: Date.now() + 86400000 }).removed, 2, "a future cutoff removes every candidate");
+assert.equal(store.listEvents({}).total, 0, "the table is empty afterwards");
+assert.equal(store.stats().frames, 3, "pruning candidates leaves the frames alone");
 
 store.close();
 store.close(); // idempotent
@@ -308,6 +316,14 @@ assert.equal(gone.historyStatus, "missing", "an aged-out event reports missing h
 assert.equal(gone.retainedFrames, 0);
 assert.equal(gone.count, 0);
 assert.equal(aged.getEvent({ eventId: agedEvent.eventId }).eventId, agedEvent.eventId, "the candidate itself survives retention");
+// Exporting an event whose frames aged out must not leave an empty miniSEED
+// behind: a zero-byte file looks like a valid recording to other tools.
+const emptyExportPath = path.join(dir, "aged.mseed");
+const emptyExport = callEventTool("export_event", aged, { eventId: agedEvent.eventId, format: "mseed", path: emptyExportPath });
+assert.equal(emptyExport.rows, 0);
+assert.equal(emptyExport.empty, true);
+assert.equal(emptyExport.path, null);
+assert.equal(fs.existsSync(emptyExportPath), false, "no file is left behind");
 aged.close();
 
 try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch { /* windows may hold WAL briefly */ }
