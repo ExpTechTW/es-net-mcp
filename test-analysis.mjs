@@ -12,7 +12,8 @@ import { EVENT_TOOLS } from './events.mjs';
 const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_history', 'check_data_quality',
   'get_health_report', 'get_noise_baseline', 'detect_events', 'get_spectrum', 'get_band_energy',
   'get_event_detail', 'get_event_comparison', 'get_storage_forecast', 'get_sensor_uptime_analysis',
-  'get_waveform_summary', 'get_polarization', 'get_daily_report'];
+  'get_waveform_summary', 'get_polarization', 'compare_periods', 'get_adaptive_threshold',
+  'get_signal_quality', 'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
 const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
@@ -58,10 +59,10 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 42);
+    assert.equal(new Set(tools).size, 45);
     const argsFor = name => name === 'get_daily_report' ? { date }
       : name === 'match_earthquakes' ? { ...range, threshold: 8, reports: [{ id: 't', time: new Date(start + 500).toISOString(), magnitude: 4 }] }
-      : name === 'get_event_comparison' ? { ...range, compareFrom: start + 60000 } : range;
+      : name === 'get_event_comparison' || name === 'compare_periods' ? { ...range, compareFrom: start + 60000 } : range;
     for (const name of [...analysisNames, ...quakeNames]) {
       assert.ok(tools.includes(name));
       const result = await tool(name, argsFor(name));
@@ -579,6 +580,109 @@ function testWaveformAndPolarization() {
   } finally { vertical.close(); }
 }
 
+async function testPeriodsAndThresholds() {
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  assert.ok(store.enabled, store.reason);
+  try {
+    // Period A is quiet and period B is four times louder; both are the same length.
+    for (let i = 0; i < 20; i++) store.insertFrame(frame(i, 1));
+    for (let i = 0; i < 20; i++) {
+      store.insertFrame({ receivedAt: start + 30000 + i * 500, ts: start + 30000 + i * 500, frameId: 100 + i,
+        x: [4], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+    }
+    const cmp = await store.runAnalysis('compare_periods', {
+      from: start, to: start + 10000, compareFrom: start + 30000, compareTo: start + 40000,
+    });
+    assert.equal(cmp.periodA.frames, 20);
+    assert.equal(cmp.periodB.frames, 20);
+    assert.equal(cmp.delta.p95Ratio, 4, 'the second period is four times louder at P95');
+    assert.equal(cmp.delta.vectorRmsP95Ratio, 4);
+    assert.equal(cmp.delta.p95ChangePct, 300);
+    assert.equal(cmp.level, 'louder');
+    assert.deepEqual(cmp.warnings, []);
+    const overlapping = await store.runAnalysis('compare_periods', {
+      from: start, to: start + 10000, compareFrom: start + 5000, compareTo: start + 15000,
+    });
+    assert.ok(overlapping.warnings.includes('periods_overlap'));
+    const unbalanced = await store.runAnalysis('compare_periods', {
+      from: start, to: start + 10000, compareFrom: start + 30000, compareTo: start + 46000,
+    });
+    assert.ok(unbalanced.warnings.includes('periods_differ_in_length'));
+    const capped = await store.runAnalysis('compare_periods', {
+      from: start, to: start + 10000, compareFrom: start + 30000, compareTo: start + 40000, maxPga: 2,
+    });
+    assert.equal(capped.periodA.frames, 20, 'maxPga caps the counts as well as the percentiles');
+    assert.equal(capped.periodB.frames, 0);
+    assert.ok(capped.warnings.includes('large_frames_excluded'));
+
+    // The estimate follows the measured background, not the biggest frame seen.
+    const estimate = await store.runAnalysis('get_adaptive_threshold', {
+      from: start, to: start + 10000, quantile: 0.95, margin: 3,
+    });
+    assert.equal(estimate.noiseLevel, 1);
+    assert.equal(estimate.recommended, 3, 'quantile rule: background 1 x margin 3');
+    assert.equal(estimate.recommendedSource, 'quantile');
+    assert.equal(estimate.triggerEstimate.frames, 0);
+    assert.equal(estimate.suggestion.tool, 'set_alert_rule');
+    assert.equal(estimate.suggestion.arguments.threshold, 3);
+    assert.ok(estimate.warnings.includes('few_frames'), '20 frames is too few to trust blindly');
+    const floored = await store.runAnalysis('get_adaptive_threshold', {
+      from: start, to: start + 10000, quantile: 0.95, margin: 3, minThreshold: 100,
+    });
+    assert.equal(floored.recommended, 100);
+    assert.equal(floored.recommendedSource, 'minimum');
+    assert.ok(floored.warnings.includes('minimum_applied'));
+    const counted = await store.runAnalysis('get_adaptive_threshold', {
+      from: start, to: start + 10000, quantile: 0.95, margin: 3, currentThreshold: 0.5,
+    });
+    assert.equal(counted.currentThreshold.frames, 20);
+    assert.equal(counted.currentThreshold.pct, 100);
+    const silent = await store.runAnalysis('get_adaptive_threshold', { from: start + 600000, to: start + 660000 });
+    assert.equal(silent.recommended, null);
+    assert.equal(silent.level, 'unknown');
+    assert.deepEqual(silent.warnings, ['no_frames']);
+  } finally { store.close(); }
+
+  const wave = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  assert.ok(wave.enabled, wave.reason);
+  try {
+    // x: a 12-sample stuck run inside a slowly rising axis. y: dead. z: a big sine.
+    for (let i = 0; i < 20; i++) {
+      const x = [], y = [], z = [];
+      for (let k = 0; k < 25; k++) {
+        x.push(k < 12 ? 0.25 : 0.05 * i + (k % 2 ? 0.01 : -0.01));
+        y.push(0);
+        z.push(1.5 * Math.sin(2 * Math.PI * 5 * ((i * 25 + k) / 50)));
+      }
+      wave.insertFrame({ receivedAt: start + i * 500, ts: start + i * 500, frameId: i, x, y, z, sensorOnline: true, intensity: 1 });
+    }
+    const quality = await wave.runAnalysis('get_signal_quality', {
+      from: start, to: start + 10000, windowMs: 10000, clipLevel: 1,
+    });
+    assert.equal(quality.samples, 500);
+    assert.equal(quality.sampleRateHz, 50);
+    assert.equal(quality.level, 'warning');
+    assert.ok(quality.axes.x.flags.includes('flatline'), 'a stuck run inside a live axis');
+    assert.ok(quality.axes.x.flags.includes('drift'), 'a rising mean shows up as drift');
+    assert.ok(quality.axes.x.driftPerHour > 0);
+    assert.ok(quality.axes.y.flags.includes('dead_axis'));
+    assert.ok(!quality.axes.y.flags.includes('flatline'), 'a wholly constant axis is dead, not flatlined');
+    assert.ok(quality.axes.z.flags.includes('clipping'));
+    assert.ok(quality.axes.z.clippedPct > 0);
+    assert.deepEqual(quality.warnings, ['flatline_x', 'drift_x', 'dead_axis_y', 'clipping_z']);
+    const relaxed = await wave.runAnalysis('get_signal_quality', {
+      from: start, to: start + 10000, windowMs: 10000, clipLevel: 4,
+    });
+    assert.equal(relaxed.axes.z.clipped, 0, 'the default clip level sits above this test signal');
+    assert.ok(!relaxed.warnings.includes('clipping_z'));
+    const none = await wave.runAnalysis('get_signal_quality', { from: start + 600000, to: start + 660000 });
+    assert.equal(none.samples, 0);
+    assert.equal(none.axes, null);
+    assert.equal(none.level, 'unknown');
+    assert.deepEqual(none.warnings, ['no_waveform']);
+  } finally { wave.close(); }
+}
+
 if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
   await import('./server.mjs');
@@ -607,6 +711,17 @@ if (!isMainThread) {
   assert.throws(() => analysisOptions('get_waveform_summary', { buckets: 5 }), /Invalid/);
   assert.equal(analysisOptions('get_polarization', {}).bins, 16);
   assert.throws(() => analysisOptions('get_polarization', { bins: 2 }), /Invalid/);
+  assert.throws(() => analysisOptions('compare_periods', { ...range }), /compareFrom is required/);
+  assert.equal(analysisOptions('compare_periods', { ...range, compareFrom: start + 60000 }).compareTo, start + 180000,
+  'the second period defaults to the same length as the first');
+  assert.deepEqual(ANALYSIS_TOOLS.find(t => t.name === 'compare_periods').inputSchema.required, ['compareFrom']);
+  assert.equal(analysisOptions('get_adaptive_threshold', {}).quantile, 0.99);
+  assert.equal(analysisOptions('get_adaptive_threshold', {}).margin, 2);
+  assert.throws(() => analysisOptions('get_adaptive_threshold', { quantile: 0.5 }), /quantile/);
+  assert.throws(() => analysisOptions('get_adaptive_threshold', { quantile: 1 }), /quantile/);
+  assert.equal(analysisOptions('get_signal_quality', {}).windowMs, 30000);
+  assert.equal(analysisOptions('get_signal_quality', {}).clipLevel, 4);
+  assert.equal(analysisOptions('get_signal_quality', {}).maxFlatSamples, 10);
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
@@ -620,6 +735,7 @@ if (!isMainThread) {
       testEventTools();
       testEarthquakeMatching();
       testWaveformAndPolarization();
+      testPeriodsAndThresholds();
       testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');

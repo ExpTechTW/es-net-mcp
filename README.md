@@ -241,11 +241,14 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_alert_status` | 目前規則、累計觸發／被冷卻抑制次數、通知與 webhook 成功失敗計數、自動捕捉次數與 `lastCapture`、最後一次警報時間 |
 | `list_alerts` | 伺服器啟動後觸發的警報，最新在前，`limit`／`offset` 分頁 |
 | `clear_alerts` | 清掉已記錄的警報（規則與累計計數保留） |
+| `compare_periods` | 同一組參數比較兩個等長時段：幀數、樣本數、PGA／合成 RMS 分位數、峰值時間、強度與觸發幀數，附 `delta` 與 `level`（`louder`／`quieter`／`similar`） |
+| `get_adaptive_threshold` | 由區間內的背景推估建議警報門檻（分位數 × `margin`；背景太平時改用 `p50 + margin × (p95 − p50)`），並估算建議與現行門檻各會觸發幾幀 |
+| `get_signal_quality` | 逐軸訊號品質：卡住的區段、飽和裁切、線性漂移與死軸，回報旗標、發生時間與漂移率 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-以上 17 個工具均可用 `{}` 呼叫（`get_event_comparison` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+以上 20 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
 
@@ -277,6 +280,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 到目前為止發過幾次警報 | `get_alert_status` | `{}` |
 | 把一段振動畫成波形圖 | `get_waveform_summary` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000,"buckets":240}` |
 | 這次振動是水平還是垂直、往哪個方向 | `get_polarization` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000,"bins":32}` |
+| 這週比上週吵多少 | `compare_periods` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","compareFrom":"2026-01-08T00:00:00+08:00"}` |
+| 警報門檻該設多少才合理 | `get_adaptive_threshold` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","margin":3}` |
+| 感測器是不是卡住或飽和了 | `get_signal_quality` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000}` |
 
 **時間與估計值**
 
@@ -339,6 +345,16 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 `get_waveform_summary` 把 `windowMs` 內的樣本等分成 `buckets` 桶（預設 120，最多 1000），每桶回傳三軸與合成向量的 min／max／RMS，另附整段的 `peak`（最大單軸絕對值）與 `vectorPeak`（最大合成向量）。`bucketMs` 是每桶的標稱秒數，波形有缺口時時間軸會被壓縮，桶界只等分樣本、不對應真實時間差；`coveredMs` 是實際分析到的長度（同樣已壓縮缺口）。
 
 `get_polarization` 對三軸套用與 PSD 相同的 Hann 窗與去均值，再取交叉頻譜的實部組成 3×3 矩陣分解，逐頻段回傳 `rectilinearity`（越接近 1 越像直線運動）、`planarity` 與主要運動方向的 `azimuthDeg`／`incidenceDeg`。方位角以 +x 軸為 0、範圍 [0,180)：單站無法判斷沿這條線往哪一側傳播。入射角 0 表示垂直、90 表示水平。`axisEnergyShare` 是三軸能量占比，`horizontalToVerticalRatio` 在完全沒有垂直能量時為 `null`，`dominant` 是能量最大頻段的極化結果。樣本少於 8 個時不做 FFT，回傳空結果。頻帶能量是積分後的能量，`totalEnergy` 約等於該窗的變異量。
+
+**時段比較與門檻**
+
+`compare_periods` 用同一組參數比較兩個時段：第一段是 `from`／`to`，第二段從 `compareFrom` 起算，`compareTo` 預設與第一段等長。兩段各自回報幀數、樣本數、PGA 與合成 RMS 分位數、峰值時間、強度與觸發幀數，另附 `delta`（`p95Ratio`、`maxPgaRatio`、`vectorRmsP95Ratio`、`p95ChangePct`）與 `level`。`level` 以 P95 變化 ±20% 為界回報 `louder`／`quieter`／`similar`，資料不足時為 `unknown`；這是描述性標籤，不是偵測判定。警示包括 `no_frames_in_first_period`、`no_frames_in_second_period`、`periods_overlap`、`periods_differ_in_length`（兩段長度差超過一成）與 `large_frames_excluded`。`includeCoverage: true` 會多跑一次品質掃描並附上缺口、缺號與重複幀數。`maxPga` 同時限制計數與分位數，兩段才不會一段含大振動、另一段不含。
+
+`get_adaptive_threshold` 從區間內的有效幀推估「比背景高多少才值得觸發」。兩條規則並存：`quantile`（預設 0.99）乘上 `margin`（預設 2），以及 `p50 + margin × (p95 − p50)`；前者優先，`recommendedSource` 說明最後採用哪一條。`minThreshold` 是下限（採用時回報 `minimum_applied`），`maxPga` 可先把大幅振動排除在背景之外。`triggerEstimate` 與 `currentThreshold` 分別估算建議門檻與現行門檻在同期間會觸發幾幀、占多少百分比。警示包括 `no_frames`、`few_frames`（少於 100 幀）、`background_dominated_by_peaks`（P99 已接近最大值，背景被峰值主導）、`recommendation_at_or_below_noise` 與 `threshold_triggers_too_often`（會觸發超過 5% 的幀）。`suggestion` 直接給出可用的 `set_alert_rule` 參數，要不要套用由呼叫端決定。
+
+**訊號品質**
+
+`get_signal_quality` 讀取 `windowMs`（預設 30 秒）內的波形，逐軸回傳 `mean`／`std`／`rms`／`min`／`max`／`peakToPeak`、`clipped` 與 `clippedPct`（|樣本| ≥ `clipLevel`，預設 4，沿用 XYZ 單位）、`longestFlatSamples`／`longestFlatAt`（最長連續相同樣本，預設 10 個以上才算）以及 `driftPerHour`／`driftAcrossWindow`／`driftToStdRatio`（最小平方線性趨勢）。旗標有 `dead_axis`（整軸毫無變化）、`flatline`（活著的軸裡出現卡住的區段）、`clipping` 與 `drift`（視窗內漂移超過 0.25 倍標準差）；`warnings` 以 `旗標_軸` 形式列出（例如 `drift_x`），任一種出現時 `level` 為 `warning`。刻意不判定直流偏位：重力本身就會讓 z 軸帶固定偏移，所以只回報 `mean` 與漂移量，交由使用者判讀。時間窗內沒有波形時回傳 `axes: null` 與 `no_waveform`。
 
 ## 本地微型資料庫（SQLite）
 

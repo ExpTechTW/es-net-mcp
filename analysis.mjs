@@ -89,6 +89,27 @@ export const ANALYSIS_TOOLS = [
     windowMs: integer(1000, 600000, 10000, 'Length of the waveform window to analyse, from the start of the range.'),
     bins: integer(4, 128, 16, 'Number of analysed frequency bands.'),
   }),
+  tool('compare_periods', 'Compare two periods of history: frames, samples, PGA and vector RMS percentiles and trigger counts, plus how much the second period changed relative to the first.', {
+    ...range, ...cadence, threshold: trigger.threshold,
+    compareFrom: time('Inclusive receive time of the second period. Required.'),
+    compareTo: time('Exclusive receive time of the second period. Defaults to compareFrom plus the length of the first period.'),
+    maxPga: { type: 'number', exclusiveMinimum: 0, description: 'Exclude frames with PGA above this value from both periods, to compare background noise only.' },
+    includeCoverage: { type: 'boolean', default: false, description: 'Also scan every frame of both periods for coverage and gaps; slower on long ranges.' },
+  }, ['compareFrom']),
+  tool('get_adaptive_threshold', 'Suggest an alert threshold from the measured background: PGA and vector RMS quantiles over the range, a margin above the noise, and how many frames the suggestion would trigger.', {
+    ...range, ...cadence,
+    quantile: { type: 'number', exclusiveMinimum: 0.5, default: 0.99, description: 'Background quantile used as the base level; must be above 0.5 and below 1.' },
+    margin: { type: 'number', exclusiveMinimum: 0, default: 2, description: 'Multiplier applied to the quantile to leave headroom above the measured noise.' },
+    maxPga: { type: 'number', exclusiveMinimum: 0, description: 'Exclude frames with PGA above this value, so one large event does not define the background.' },
+    minThreshold: { type: 'number', exclusiveMinimum: 0, description: 'Floor for the recommendation, for example the intensity level that must raise an alert.' },
+    currentThreshold: { type: 'number', exclusiveMinimum: 0, description: 'Existing threshold to compare against the measurement.' },
+  }),
+  tool('get_signal_quality', 'Waveform-level sensor check: per-axis DC level, drift, clipping and flatline runs, so a stuck, saturated or slowly drifting sensor is visible even while frames keep arriving.', {
+    ...range, ...cadence,
+    windowMs: integer(1000, 600000, 30000, 'Length of the waveform window to inspect, from the start of the range.'),
+    clipLevel: { type: 'number', exclusiveMinimum: 0, default: 4, description: 'Absolute sample value counted as clipped.' },
+    maxFlatSamples: integer(2, 10000, 10, 'Identical consecutive samples per axis that count as a flatline run.'),
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -157,6 +178,15 @@ export function analysisOptions(name, args, now = Date.now()) {
     o.compareTo = o.compareTo === undefined ? o.compareFrom + o.windowMs : timestamp(o.compareTo);
     if (o.compareFrom >= o.compareTo) throw new Error('compareFrom must precede compareTo');
   }
+  if (name === 'compare_periods') {
+    if (o.compareFrom === undefined) throw new Error('compareFrom is required');
+    o.compareFrom = timestamp(o.compareFrom);
+    o.compareTo = o.compareTo === undefined ? o.compareFrom + (o.to - o.from) : timestamp(o.compareTo);
+    if (o.compareFrom >= o.compareTo) throw new Error('compareFrom must precede compareTo');
+  }
+  if (name === 'get_adaptive_threshold' && !(o.quantile > 0.5 && o.quantile < 1)) {
+    throw new Error('quantile must be above 0.5 and below 1');
+  }
   if (name === 'get_storage_forecast') o.now = now;
   return o;
 }
@@ -220,12 +250,16 @@ function baseline(db, o, pga = percentiles(db, o, 'pga')) {
   return { maxPga: o.maxPga ?? null, frames: pga.frames, pga, vectorRms };
 }
 function stats(db, o, quality) {
+  // maxPga caps the counts too, so a comparison that excludes large frames stays
+  // internally consistent with the percentiles it reports.
+  const cap = o.maxPga != null ? ' AND pga <= ?' : '';
+  const capParams = o.maxPga != null ? [o.maxPga] : [];
   const r = db.prepare(`SELECT ${aggregates}, COUNT(CASE WHEN pga >= ? THEN 1 END) AS triggeredFrames
-    FROM frames WHERE ${windowSql} AND ${valid}`).get(o.threshold, o.from, o.to);
-  const peak = db.prepare(`SELECT recv_at FROM frames WHERE ${windowSql} AND ${valid} AND pga = ? ORDER BY recv_at LIMIT 1`)
-    .get(o.from, o.to, r.maxPga);
+    FROM frames WHERE ${windowSql} AND ${valid}${cap}`).get(o.threshold, o.from, o.to, ...capParams);
+  const peak = db.prepare(`SELECT recv_at FROM frames WHERE ${windowSql} AND ${valid} AND pga = ?${cap} ORDER BY recv_at LIMIT 1`)
+    .get(o.from, o.to, r.maxPga, ...capParams);
   const distribution = {};
-  for (const row of db.prepare(`SELECT intensity, COUNT(*) AS n FROM frames WHERE ${windowSql} AND ${valid} GROUP BY intensity`).all(o.from, o.to)) {
+  for (const row of db.prepare(`SELECT intensity, COUNT(*) AS n FROM frames WHERE ${windowSql} AND ${valid}${cap} GROUP BY intensity`).all(o.from, o.to, ...capParams)) {
     const key = intensityBucket(row.intensity) ?? 'unknown';
     distribution[key] = (distribution[key] || 0) + row.n;
   }
@@ -864,6 +898,165 @@ function uptimeAnalysis(db, o) {
     maxUptimeS, lastUptimeS, warnings };
 }
 
+// Nearest-rank quantile at any level: get_adaptive_threshold is not tied to P95/P99.
+function quantileOf(db, o, expression, q) {
+  const row = db.prepare(`WITH ranked AS (
+      SELECT ${expression} AS v, ROW_NUMBER() OVER (ORDER BY ${expression}) AS pos, COUNT(*) OVER () AS total
+      FROM frames WHERE ${windowSql} AND ${valid} AND pga <= ? AND (${expression}) IS NOT NULL
+    ) SELECT COUNT(*) AS frames,
+      MAX(CASE WHEN pos = CAST(total * ? + 0.999999 AS INTEGER) THEN v END) AS value FROM ranked`)
+    .get(o.from, o.to, o.maxPga ?? Number.MAX_VALUE, q);
+  return { frames: Number(row.frames || 0), value: row.value ?? null };
+}
+
+function periodSummary(db, o, includeCoverage) {
+  const quality = includeCoverage ? scan(db, o, false).quality : null;
+  const s = stats(db, o, { estimatedCoveragePct: quality ? quality.estimatedCoveragePct : null });
+  const b = baseline(db, o, s.pga);
+  return {
+    from: iso(o.from), to: iso(o.to), durationMs: o.to - o.from,
+    frames: s.frames, samples: s.samples, peakAt: s.peakAt,
+    pga: s.pga, vectorRms: b.vectorRms,
+    maxIntensity: s.maxIntensity, avgIntensity: s.avgIntensity,
+    triggeredFrames: s.triggeredFrames,
+    estimatedCoveragePct: quality ? quality.estimatedCoveragePct : null,
+    ...(quality ? { gaps: quality.gapCount, missingIds: quality.missingIds, duplicateFrames: quality.duplicateFrames } : {}),
+  };
+}
+
+const ratioOf = (x, y) => x != null && y ? +(x / y).toFixed(4) : null;
+
+function periodComparison(db, o) {
+  const first = periodSummary(db, o, o.includeCoverage);
+  const second = periodSummary(db, { ...o, from: o.compareFrom, to: o.compareTo }, o.includeCoverage);
+  const p95ChangePct = first.pga.p95 ? +((100 * (second.pga.p95 - first.pga.p95)) / first.pga.p95).toFixed(2) : null;
+  const delta = {
+    frames: second.frames - first.frames,
+    triggeredFrames: second.triggeredFrames - first.triggeredFrames,
+    maxPgaRatio: ratioOf(second.pga.max, first.pga.max),
+    p95Ratio: ratioOf(second.pga.p95, first.pga.p95),
+    vectorRmsP95Ratio: ratioOf(second.vectorRms.p95, first.vectorRms.p95),
+    p95ChangePct,
+  };
+  const warnings = [];
+  if (!first.frames) warnings.push('no_frames_in_first_period');
+  if (!second.frames) warnings.push('no_frames_in_second_period');
+  if (o.compareFrom < o.to && o.compareTo > o.from) warnings.push('periods_overlap');
+  const longest = Math.max(first.durationMs, second.durationMs);
+  if (longest && Math.abs(first.durationMs - second.durationMs) / longest > 0.1) warnings.push('periods_differ_in_length');
+  if (o.maxPga != null) warnings.push('large_frames_excluded');
+  // A reporting band, not a detection rule: within +-20% the periods count as similar.
+  const level = p95ChangePct == null ? 'unknown' : p95ChangePct > 20 ? 'louder' : p95ChangePct < -20 ? 'quieter' : 'similar';
+  return { periodA: first, periodB: second, delta, level, warnings };
+}
+
+function framesAbove(db, o, value, total) {
+  const r = db.prepare(`SELECT COUNT(*) AS frames, MAX(pga) AS maxPga FROM frames
+    WHERE ${windowSql} AND ${valid} AND pga >= ?`).get(o.from, o.to, value);
+  const frames = Number(r.frames || 0);
+  return { threshold: value, frames, pct: total ? +(100 * frames / total).toFixed(3) : null, maxPga: r.maxPga ?? null };
+}
+
+function adaptiveThreshold(db, o) {
+  const s = stats(db, o, { estimatedCoveragePct: null });
+  const pga = s.pga;
+  const vectorRms = baseline(db, o, pga).vectorRms;
+  const pgaLevel = quantileOf(db, o, 'pga', o.quantile);
+  const vectorLevel = quantileOf(db, o, 'rms_x*rms_x + rms_y*rms_y + rms_z*rms_z', o.quantile);
+  const spread = pga.p50 != null && pga.p95 != null ? pga.p95 - pga.p50 : null;
+  const quantileRule = pgaLevel.value == null ? null : +(pgaLevel.value * o.margin).toPrecision(6);
+  // Scale the margin by the measured spread, which survives a heavy tail better than the peak.
+  const spreadRule = pga.p50 == null || spread == null ? null : +(pga.p50 + o.margin * spread).toPrecision(6);
+  const minimum = o.minThreshold ?? null;
+  const raw = quantileRule ?? spreadRule;
+  const recommended = raw == null ? null : minimum == null ? raw : Math.max(raw, minimum);
+  const recommendedSource = raw == null ? null
+    : minimum != null && minimum > raw ? 'minimum' : quantileRule != null ? 'quantile' : 'spread';
+  const total = o.maxPga != null ? pgaLevel.frames : s.frames;
+  const triggerEstimate = recommended == null ? null : framesAbove(db, o, recommended, total);
+  const currentThreshold = o.currentThreshold == null ? null : framesAbove(db, o, o.currentThreshold, total);
+  const warnings = [];
+  if (!s.frames) warnings.push('no_frames');
+  else if (s.frames < 100) warnings.push('few_frames');
+  if (o.maxPga != null) warnings.push('large_frames_excluded');
+  if (pga.p99 != null && pga.max > 0 && pga.p99 / pga.max > 0.9) warnings.push('background_dominated_by_peaks');
+  if (recommended != null && pga.p50 != null && recommended <= pga.p50) warnings.push('recommendation_at_or_below_noise');
+  if (triggerEstimate && triggerEstimate.pct > 5) warnings.push('threshold_triggers_too_often');
+  if (recommendedSource === 'minimum') warnings.push('minimum_applied');
+  const level = !s.frames ? 'unknown'
+    : warnings.some(w => w === 'few_frames' || w === 'recommendation_at_or_below_noise' || w === 'threshold_triggers_too_often')
+      ? 'warning' : 'ok';
+  return {
+    frames: s.frames, samples: s.samples, quantile: o.quantile, margin: o.margin, maxPga: o.maxPga ?? null,
+    noiseLevel: pga.p50, noiseSpread: spread, pga, vectorRms,
+    quantileLevel: { quantile: o.quantile, pga: pgaLevel.value,
+      vectorRms: vectorLevel.value == null ? null : Math.sqrt(vectorLevel.value) },
+    rules: { quantileRule, spreadRule, minimum },
+    recommended, recommendedSource, triggerEstimate, currentThreshold,
+    suggestion: recommended == null ? null : {
+      tool: 'set_alert_rule', arguments: { threshold: recommended },
+      note: 'Call set_alert_rule with this threshold to alert on frames above the measured background.',
+    },
+    level, warnings,
+  };
+}
+
+function signalQuality(db, o) {
+  const w = readWaveform(db, o);
+  const base = { windowMs: o.windowMs, sampleRateHz: null, samples: 0, frames: 0, windowStart: null,
+    coveredMs: 0, clipLevel: o.clipLevel, maxFlatSamples: o.maxFlatSamples, axes: null,
+    level: 'unknown', warnings: ['no_waveform'] };
+  if (!w.frames || w.x.length < 2) return base;
+  const fs = w.sampleRateHz;
+  const firstMs = Date.parse(w.firstAt);
+  const samples = w.x.length;
+  const axes = {};
+  const warnings = [];
+  for (const [key, signal] of [['x', w.x], ['y', w.y], ['z', w.z]]) {
+    const n = signal.length;
+    let sum = 0, sumSq = 0, min = Infinity, max = -Infinity, clipped = 0;
+    let run = 0, longestFlat = 0, longestFlatAt = 0, prev = null;
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (let i = 0; i < n; i++) {
+      const v = signal[i];
+      sum += v; sumSq += v * v;
+      if (v < min) min = v;
+      if (v > max) max = v;
+      if (Math.abs(v) >= o.clipLevel) clipped++;
+      if (prev !== null && v === prev) { run++; if (run > longestFlat) { longestFlat = run; longestFlatAt = i; } } else run = 0;
+      prev = v;
+      sx += i; sy += v; sxx += i * i; sxy += i * v;
+    }
+    const mean = sum / n;
+    const std = Math.sqrt(Math.max(0, sumSq / n - mean * mean));
+    const denom = n * sxx - sx * sx;
+    const slope = denom ? (n * sxy - sx * sy) / denom : 0; // per sample
+    const driftAcrossWindow = slope * (n - 1);
+    const flatSamples = longestFlat ? longestFlat + 1 : 0;
+    const flags = [];
+    if (std === 0) flags.push('dead_axis');
+    // A wholly constant axis is already dead; flatline means a stuck run inside a live one.
+    if (flatSamples >= o.maxFlatSamples && !(std === 0 && flatSamples === n)) flags.push('flatline');
+    if (clipped) flags.push('clipping');
+    if (std > 0 && Math.abs(driftAcrossWindow) > 0.25 * std) flags.push('drift');
+    for (const flag of flags) warnings.push(`${flag}_${key}`);
+    const round = v => v == null || !Number.isFinite(v) ? null : +v.toPrecision(6);
+    axes[key] = {
+      samples: n, mean: round(mean), std: round(std), rms: round(Math.sqrt(sumSq / n)),
+      min: round(min), max: round(max), peakToPeak: round(max - min),
+      clipped, clippedPct: +(100 * clipped / n).toFixed(3),
+      longestFlatSamples: flatSamples,
+      longestFlatAt: flatSamples ? new Date(firstMs + (longestFlatAt / fs) * 1000).toISOString() : null,
+      driftPerHour: round(slope * fs * 3600), driftAcrossWindow: round(driftAcrossWindow),
+      driftToStdRatio: std > 0 ? round(Math.abs(driftAcrossWindow) / std) : null,
+      flags,
+    };
+  }
+  return { ...base, sampleRateHz: +fs.toPrecision(6), samples, frames: w.frames, windowStart: w.firstAt,
+    coveredMs: +(((samples - 1) / fs) * 1000).toFixed(1), axes,
+    level: warnings.length ? 'warning' : 'ok', warnings };
+}
+
 const EARTH_RADIUS_KM = 6371;
 const P_VELOCITY_KMS = 6.5;
 const S_VELOCITY_KMS = 3.5;
@@ -997,6 +1190,9 @@ export function analyze(db, name, o) {
     case 'get_sensor_uptime_analysis': return { ...bounds, ...uptimeAnalysis(db, o) };
     case 'get_waveform_summary': return { ...bounds, ...waveformSummary(db, o) };
     case 'get_polarization': return { ...bounds, ...polarization(db, o) };
+    case 'compare_periods': return { ...bounds, ...periodComparison(db, o) };
+    case 'get_adaptive_threshold': return { ...bounds, ...adaptiveThreshold(db, o) };
+    case 'get_signal_quality': return { ...bounds, ...signalQuality(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);
