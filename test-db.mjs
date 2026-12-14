@@ -244,18 +244,20 @@ assert.equal(off.enabled, true, "creates nested dirs");
 off.close();
 
 // ---- analysis scheduling ----
-// Taking the quality scan out of get_history_stats must not change the coverage
-// it reports, so compare it against the scan-based tool on the same window.
+// Coverage excludes adjacent duplicate frames even though the SQL aggregates
+// count both stored rows.
 const sched = openStoreSafe({ dbPath: path.join(dir, "sched.db"), retentionDays: 0, analysisWorkers: 2 });
 for (let i = 0; i < 40; i++) sched.insertFrame(mkFrame(i, i === 30 ? 9 : 0.5));
 for (let i = 40; i < 60; i++) sched.insertFrame({ ...mkFrame(i, 0.5), receivedAt: BASE + i * 1000 });
+sched.insertFrame({ ...mkFrame(59, 0.5), receivedAt: BASE + 59000 });
 sched.flush();
 const window = { from: BASE, to: BASE + 120000 };
 const statsOnly = await sched.runAnalysis("get_history_stats", window);
 const qualityScan = await sched.runAnalysis("check_data_quality", window);
 assert.equal(statsOnly.estimatedCoveragePct, qualityScan.estimatedCoveragePct,
-  "coverage must match the row-by-row scan it replaced");
-assert.equal(statsOnly.frames, qualityScan.validFrames, "the aggregate counts the same valid rows");
+  "coverage must match the quality scan even with duplicates");
+assert.equal(qualityScan.duplicateFrames, 1);
+assert.equal(statsOnly.frames, qualityScan.validFrames + 1);
 
 // Concurrent calls each get their own reader: a slow scan used to block every
 // other analysis tool, and a job that never returns used to hang the caller.
@@ -264,17 +266,20 @@ const [events2, quality2] = await Promise.all([
   sched.runAnalysis("check_data_quality", window),
 ]);
 assert.ok(events2.count >= 1, "a concurrent detect_events still sees its window");
-assert.equal(quality2.frames, 60);
+assert.equal(quality2.frames, 61);
 assert.equal((await sched.runAnalysis("get_history_stats", window)).frames, statsOnly.frames,
   "the store keeps serving after concurrent calls");
 sched.close();
 
-// A job that overruns is rejected instead of hanging, and the store stays usable.
-const impatient = openStoreSafe({ dbPath: path.join(dir, "impatient.db"), retentionDays: 0, analysisWorkers: 1, analysisTimeoutMs: 5 });
+// A job that overruns its deadline is rejected instead of hanging the caller; a
+// 1 ms deadline makes that deterministic without needing a slow query.
+const impatient = openStoreSafe({ dbPath: path.join(dir, "impatient.db"), retentionDays: 0, analysisWorkers: 1, analysisTimeoutMs: 1 });
 impatient.insertFrame(mkFrame(1, 1));
 impatient.flush();
-assert.equal((await impatient.runAnalysis("get_history_stats", window)).frames, 1,
-  "an out-of-range timeout is clamped, not applied as a 5 ms deadline");
+await assert.rejects(impatient.runAnalysis("get_history_stats", window), /timed out/,
+  "an analysis that overruns its deadline must fail, not wait forever");
+await assert.rejects(impatient.runAnalysis("get_history_stats", window), /timed out/,
+  "the slot is recycled, so the next call gets a clean reader");
 impatient.close();
 await assert.rejects(impatient.runAnalysis("get_history_stats", window), /closed/,
   "a closed store rejects immediately rather than waiting on a worker");

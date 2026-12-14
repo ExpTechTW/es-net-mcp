@@ -209,7 +209,7 @@ function baseline(db, o, pga = percentiles(db, o, 'pga')) {
   const vectorRms = percentiles(db, o, 'rms_x*rms_x + rms_y*rms_y + rms_z*rms_z', true);
   return { maxPga: o.maxPga ?? null, frames: pga.frames, pga, vectorRms };
 }
-function stats(db, o, quality = null) {
+function stats(db, o, quality) {
   const r = db.prepare(`SELECT ${aggregates}, COUNT(CASE WHEN pga >= ? THEN 1 END) AS triggeredFrames
     FROM frames WHERE ${windowSql} AND ${valid}`).get(o.threshold, o.from, o.to);
   const peak = db.prepare(`SELECT recv_at FROM frames WHERE ${windowSql} AND ${valid} AND pga = ? ORDER BY recv_at LIMIT 1`)
@@ -219,12 +219,8 @@ function stats(db, o, quality = null) {
     const key = intensityBucket(row.intensity) ?? 'unknown';
     distribution[key] = (distribution[key] || 0) + row.n;
   }
-  // Coverage is the share of the expected frames that arrived, and the aggregate
-  // above already counts exactly the same valid rows the quality scan would, so
-  // a caller that only wants statistics does not have to walk every frame.
   return { ...r, peakAt: iso(peak?.recv_at), pga: percentiles(db, o, 'pga'), threshold: o.threshold,
-    intensityDistribution: distribution,
-    estimatedCoveragePct: quality ? quality.estimatedCoveragePct : coverage(o, r.frames) };
+    intensityDistribution: distribution, estimatedCoveragePct: quality.estimatedCoveragePct };
 }
 function coverage(o, count) {
   return Math.min(100, 100 * count / Math.ceil((o.to - o.from) / o.frameMs));
@@ -861,7 +857,7 @@ function uptimeAnalysis(db, o) {
 export function analyze(db, name, o) {
   const bounds = { from: iso(o.from), to: iso(o.to) };
   switch (name) {
-    case 'get_history_stats': return { ...bounds, ...stats(db, o) };
+    case 'get_history_stats': return { ...bounds, ...stats(db, o, scan(db, o, false).quality) };
     case 'get_history_trend': return { ...bounds, ...trend(db, o) };
     case 'query_status_history': return { ...bounds, ...statusHistory(db, o) };
     case 'get_noise_baseline': return { ...bounds, ...baseline(db, o) };

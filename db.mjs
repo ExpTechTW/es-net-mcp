@@ -248,7 +248,9 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
   analysisWorkers = 2, analysisTimeoutMs = 60000 } = {}) {
   const say = (m) => log && log(m);
   const workers = Math.min(Math.max(Number(analysisWorkers) || 2, 1), 8);
-  const timeoutMs = Math.min(Math.max(Number(analysisTimeoutMs) || 60000, 1000), 600000);
+  // The CLI and config file enforce a 1000 ms floor; the store itself only needs
+  // the deadline to be positive, so tests can drive the timeout path directly.
+  const timeoutMs = Number(analysisTimeoutMs) > 0 ? Number(analysisTimeoutMs) : 60000;
   if (!DatabaseSync) {
     return { enabled: false, reason: `node:sqlite unavailable (${SQLITE_ERROR || "unknown"}); need Node >=22.5 (>=23.4 flag-free)` };
   }
@@ -634,7 +636,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
           // let the next call start from a clean reader instead of a stuck one.
           stopSlot(slot, 'timeout');
         }, timeoutMs);
-        timer.unref?.();
+        // A deadline must fire even when nothing else keeps the loop alive.
         slot.job = { id, resolve, reject, timer };
         try { const w = ensureWorker(slot); w.ref(); w.postMessage({ id, name, options }); }
         catch (e) { slot.job = null; clearTimeout(timer); reject(e); }
