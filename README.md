@@ -211,6 +211,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_spectrum` | 計算指定時間範圍內波形的單邊功率譜密度 (PSD)，可用於比較不同時段的頻率成分 |
 | `get_band_energy` | 計算特定頻率範圍內的總能量，可用於區分交通/機器噪音與寬頻震動 |
 | `get_event_detail` | 單一事件視窗的深入分析：逐軸波形極值與 RMS、幀數與時長、主頻，以及固定頻段的能量占比 |
+| `match_earthquakes` | 把偵測到的振動候選與呼叫端提供的地震報告（`reports`：起源時間、規模、可選震央）對時比對；有給測站座標時改用 S 波到時預測，回報時間差、距離與配對結果 |
 | `get_event_comparison` | 兩個視窗並排比較：PGA 比值、逐軸 RMS 比值、主頻差與各頻段能量占比 |
 | `get_storage_forecast` | 依近期成長率預測資料庫容量：每日位元組／幀數、保留期下的穩定狀態、磁碟剩餘空間可撐幾天 |
 | `get_sensor_uptime_analysis` | 區間內的可用性：狀態分鐘覆蓋率、有效幀覆蓋率、重啟次數與斷線區段 |
@@ -234,11 +235,15 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `list_events` | 列出已存事件，預設依開始時間新到舊；`limit` 最多 500，另有 `offset`、`hasMore`、`nextOffset` |
 | `get_event` | 取單一已存事件：偵測設定、起訖時間、涵蓋的幀列範圍、觸發幀數與峰值 |
 | `replay_event` | 依事件回放當初觸發的幀（由首列到末列），可帶波形；資料被保留期清掉時回報 `historyStatus` 為 `partial`／`missing` |
+| `set_alert_rule` | 設定即時 PGA 警報規則：`threshold`、`cooldownMs`（預設 30000）、可選 `webhookUrl`；`enabled:false` 保留規則但停用，`clear:true` 移除規則 |
+| `get_alert_status` | 目前規則、累計觸發／被冷卻抑制次數、通知與 webhook 成功失敗計數、最後一次警報時間 |
+| `list_alerts` | 伺服器啟動後觸發的警報，最新在前，`limit`／`offset` 分頁 |
+| `clear_alerts` | 清掉已記錄的警報（規則與累計計數保留） |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-以上 16 個工具均可用 `{}` 呼叫（`get_event_comparison` 另需 `compareFrom`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+以上 17 個工具均可用 `{}` 呼叫（`get_event_comparison` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
 
@@ -260,6 +265,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 把某段時間的振動候選存下來 | `save_events` | `{"from":"2026-01-01T03:00:00+08:00","to":"2026-01-01T04:00:00+08:00","threshold":8}` |
 | 已存事件的清單 | `list_events` | `{"limit":20}` |
 | 回放某個事件的波形 | `replay_event` | `{"eventId":3,"includeWaveform":true,"limit":40}` |
+| 這批振動有沒有對上官方地震報告 | `match_earthquakes` | `{"from":"2026-01-01T03:00:00+08:00","to":"2026-01-01T04:00:00+08:00","threshold":8,"stationLat":25.03,"stationLon":121.56,"reports":[{"id":"CWA-1","time":"2026-01-01T03:12:10+08:00","magnitude":5.2,"lat":24.1,"lon":121.6}]}` |
+| PGA 超過 10 就在串流上通知我 | `set_alert_rule` | `{"threshold":10,"cooldownMs":60000}` |
+| 到目前為止發過幾次警報 | `get_alert_status` | `{}` |
 | 把一段振動畫成波形圖 | `get_waveform_summary` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000,"buckets":240}` |
 | 這次振動是水平還是垂直、往哪個方向 | `get_polarization` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000,"bins":32}` |
 
@@ -298,6 +306,18 @@ CSV 欄位固定為 `tsIso, receivedAtIso, frameId, count, intensity, a, pga, rm
 分析類工具的成本幾乎都隨「掃過的幀數」成長，24 小時的預設窗在每秒 2 幀的資料量下就是十多萬幀。`get_history_stats` 會掃描查詢區間以排除覆蓋率計算中的重複幀，並計算精確的 PGA 百分位數。縮小 `from`／`to` 能減少掃描與排序的資料量。
 
 分析請求由獨立的唯讀執行緒處理，預設 2 個槽可同時執行（`--analysis-workers`）。1.8.0 只有一個槽且嚴格排隊，一個慢查詢會讓後面的分析工具全部等待：實測 24 小時 `get_history_stats` 進行中時，`get_spectrum` 從 0.1 秒被拖到 7 秒；改成多槽後同一情境回到 0.18 秒。分析開始執行後超過 `--analysis-timeout-ms`（預設 60000）會回報逾時並回收該槽。所有槽都忙碌時，後續請求仍會排隊，排隊時間另計。
+
+**地震報告比對**
+
+`match_earthquakes` 不連外，報告由呼叫端傳入 `reports`，所以任何來源（CWA、DPIP、USGS、自己的清單）都能用，離線環境也行。每筆報告需要 `time`（起源時間，ISO 或 epoch 毫秒），`magnitude`／`lat`／`lon`／`depthKm`／`place`／`id` 可選。給了 `stationLat`／`stationLon` 時，會用 Haversine 算震央距離，並以 S 波速度 3.5 km/s 推估到時（P 波 6.5 km/s 一併回報），配對改比對「預測到時」而不是起源時間；沒有座標時就只能比起源時間。配對採最接近優先、事件與報告各自最多用一次，`toleranceMs`（預設 120000）決定可接受的時間差。
+
+輸出分成 `events`（每個候選帶 `match`，沒有配對時為 `null`）、`reports`（每筆帶 `matched` 與命中的事件）與 `summary`（配對數、未配對數、平均與平均絕對時間差）。**時間吻合只代表兩者一致，單站無法確認地震、也無法定位。**
+
+**即時警報**
+
+`set_alert_rule` 設好門檻後，每一幀 DATA 都會檢查三軸合成 PGA（與寫入資料庫的演算法相同）。超過門檻時：發出一次 MCP `notifications/message`（`level: warning`、`data.type: vibration_alert`，帶 `pga`、`intensity`、`frameId`、`deviceTs`），若有 `webhookUrl` 再 POST 同樣的 JSON（5 秒逾時，成功／失敗都計數），並存入記憶體清單（最多 200 筆）。`cooldownMs` 之內的重複觸發會被抑制並累計到 `counts.suppressed`；`counts.raised` 是累計觸發次數，`clear_alerts` 不會歸零它。規則與警報都只存在記憶體，伺服器重啟即消失；要長期保存請用 `save_events`。
+
+webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器不需要任何對外連線。
 
 **容量與可用性**
 
@@ -376,6 +396,7 @@ npx（已發佈）或在地 `--prefix`，見 [`mcp-config.json`](./mcp-config.js
 - [`mseed.mjs`](./mseed.mjs) — miniSEED v2.4 編碼器（4096-byte records、float32，三軸波形寫檔，零 npm 依賴）
 - [`analysis.mjs`](./analysis.mjs) 與 [`analysis-worker.mjs`](./analysis-worker.mjs) — 歷史分析工具定義、查詢、振動偵測與背景執行
 - [`events.mjs`](./events.mjs) — 已存振動候選的工具定義與回放介面（存進 SQLite 的 `events` 表，回放以幀列範圍為準）
+- [`alerts.mjs`](./alerts.mjs) — 即時 PGA 警報規則、冷卻抑制、MCP 通知與 webhook 派送（狀態只在記憶體）
 - [`config.mjs`](./config.mjs) — `--config` JSON 設定檔載入與 MCP 工具參數的 JSON-Schema 子集驗證
 - [`fixtures.mjs`](./fixtures.mjs) — 測試用 DATA 幀編碼器（對應 `decode.mjs` 的 Exp-Golomb 規則），可合成裝置串流
 - [`test-config.mjs`](./test-config.mjs) — 設定檔鍵值/型別/範圍與 `validateArgs` 的通過及錯誤案例

@@ -25,6 +25,7 @@ import { buildDashboard, waveStats as waveStatsLocal, intensityHistory as intens
 import { openStoreSafe, defaultDbPath } from "./db.mjs";
 import { ANALYSIS_TOOLS } from './analysis.mjs';
 import { EVENT_TOOLS, callEventTool } from './events.mjs';
+import { ALERT_TOOLS, createAlerts } from './alerts.mjs';
 import { loadConfig, validateArgs } from './config.mjs';
 
 const VERSION = (() => {
@@ -81,6 +82,7 @@ if (CLI.help || CLI.h) {
   process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --analysis-workers <n>   Parallel analysis readers, 1-8 (env ES_NET_ANALYSIS_WORKERS, default 2)\n  --analysis-timeout-ms <n> One analysis call fails after this many ms instead of hanging (env ES_NET_ANALYSIS_TIMEOUT_MS, default 60000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
 process.stderr.write(`Analysis: ${ANALYSIS_TOOLS.map(t => t.name).join(', ')}\n`);
 process.stderr.write(`Events: ${EVENT_TOOLS.map(t => t.name).join(', ')}\n`);
+process.stderr.write(`Alerts: ${ALERT_TOOLS.map(t => t.name).join(', ')}\n`);
   process.stderr.write('--config <file>  JSON settings (CLI > environment > file)\n');
   process.exit(0);
 }
@@ -217,6 +219,21 @@ function dbDisplayPath() {
   const home = process.env.USERPROFILE || process.env.HOME;
   return home && p.toLowerCase().startsWith(home.toLowerCase()) ? `~${p.slice(home.length)}` : p;
 }
+
+// Live threshold alerts. The notification path is the stdio JSON-RPC stream, and
+// the optional webhook lets a headless setup react without an MCP client.
+const alerts = createAlerts({
+  notify: (params) => send({ jsonrpc: '2.0', method: 'notifications/message', params }),
+  post: async (url, payload) => {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 5000);
+    try {
+      const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload), signal: ac.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } finally { clearTimeout(timer); }
+  },
+});
 
 // ---------------- SSE client ----------------
 const state = {
@@ -369,6 +386,7 @@ function handleFrame(eventName, id, dataB64, session) {
       if (state.history.length > HISTORY_CAP) state.history.splice(0, state.history.length - HISTORY_CAP);
       if (store.enabled) store.insertFrame(decoded);
       acceptResumeFrame(session, decoded.frameId);
+      alerts.observe(decoded);
     }
   } catch (e) {
     noteError(`decode ${eventName}#${id}`, e);
@@ -671,6 +689,7 @@ const TOOLS = [
   },
   ...ANALYSIS_TOOLS,
   ...EVENT_TOOLS,
+  ...ALERT_TOOLS,
 ];
 
 async function callTool(name, args) {
@@ -683,6 +702,7 @@ async function callTool(name, args) {
   if (EVENT_TOOLS.some(t => t.name === name)) {
     return store.enabled ? callEventTool(name, store, args) : storeDisabled();
   }
+  if (ALERT_TOOLS.some(t => t.name === name)) return alerts.call(name, args);
   switch (name) {
     case "get_device_info": {
       const waitMs = Math.min(Math.max(Number(args.waitMs ?? 5000) || 0, 0), 30000);

@@ -10,7 +10,7 @@ import { crc16 } from './decode.mjs';
 // so a synthetic device can push frames, stall, disconnect and replay at will.
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function rpcClient(worker) {
+function rpcClient(worker, notifications = []) {
   let buffer = '';
   let nextId = 1;
   const pending = new Map();
@@ -22,6 +22,7 @@ function rpcClient(worker) {
     for (const line of lines) {
       let msg;
       try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.method) { notifications.push(msg); continue; }
       const waiter = pending.get(msg.id);
       if (waiter) { pending.delete(msg.id); waiter(msg); }
     }
@@ -55,6 +56,17 @@ async function waitStatus(rpc, predicate, message) {
 
 const waitConnected = (rpc) => waitStatus(rpc, (s) => s.connected, 'stream never connected');
 
+// Poll any check until it returns something truthy: alerts are raised on the
+// frame path and their webhook lands asynchronously.
+async function waitUntil(check, message) {
+  for (let i = 0; i < 120; i++) {
+    const value = await check();
+    if (value) return value;
+    await sleep(50);
+  }
+  throw new Error(message);
+}
+
 async function suite() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-live-'));
   const file = path.join(dir, 'live.db');
@@ -69,7 +81,8 @@ async function suite() {
   worker.stderr.on('data', (d) => { if (process.env.ES_NET_TEST_VERBOSE) process.stderr.write(`[server] ${d}`); });
   const device = port1;
   const send = (msg) => device.postMessage(msg);
-  const rpc = rpcClient(worker);
+  const notifications = [];
+  const rpc = rpcClient(worker, notifications);
   // Frames pushed before the server connects are lost, so replay each burst
   // until the expected frame is observed instead of guessing at timing.
   const burst = async (count, tsBase, frameIdBase) => {
@@ -93,10 +106,17 @@ async function suite() {
     assert.equal(ring.historyFrames, 3, 'ring must stay at --history-cap');
     assert.equal(ring.resume.requests, 0);
     assert.equal(ring.resume.lastFrameId, 102);
-    const pendingStream = callTool(rpc, 'stream_samples', { frames: 4, timeoutMs: 5000, includeWaveform: true });
-    await sleep(100);
-    for (let i = 0; i < 4; i++) send({ type: 'push', ts: base + 2000 + i * 500, frameId: 200 + i });
-    const streamed = await pendingStream;
+    // The stall watchdog cycles the connection when the device goes quiet, so the
+    // burst is repeated until the stream has collected all four frames.
+    const pendingStream = callTool(rpc, 'stream_samples', { frames: 4, timeoutMs: 8000, includeWaveform: true });
+    pendingStream.catch(() => {});
+    let streamed = null;
+    for (let attempt = 0; attempt < 15 && !streamed; attempt++) {
+      await sleep(100);
+      for (let i = 0; i < 4; i++) send({ type: 'push', ts: base + 2000 + i * 500, frameId: 200 + i });
+      streamed = await Promise.race([pendingStream, sleep(250).then(() => null)]);
+    }
+    streamed ??= await pendingStream;
     assert.equal(streamed.collected, 4, 'stream must deliver every requested frame while the ring is full');
     assert.equal(streamed.truncatedByTimeout, false);
     assert.ok(Array.isArray(streamed.frames[0].x), 'includeWaveform must return xyz arrays');
@@ -220,6 +240,55 @@ async function suite() {
     assert.equal(s1.buzz1, 1);
     assert.equal(s1.oledSleep, true);
 
+    // 9. Threshold alerts: a rule fires once per cooldown, notifies the client
+    // over the JSON-RPC stream and POSTs the webhook, all from the live frame path.
+    const rule = await callTool(rpc, 'set_alert_rule', { threshold: 10, cooldownMs: 60000, webhookUrl: 'http://hooks.test/alert' });
+    assert.equal(rule.rule.threshold, 10);
+    assert.equal(rule.rule.webhookUrl, 'http://hooks.test/alert');
+    assert.equal((await callTool(rpc, 'get_alert_status')).counts.raised, 0, 'the rule alone must not raise anything');
+
+    // The watchdog cycles the connection while the earlier sections run, so a
+    // burst has to be repeated with fresh ids until the server has it.
+    await waitConnected(rpc);
+    let attempt = 0;
+    const status = await waitUntil(async () => {
+      attempt++;
+      for (let i = 0; i < 3; i++) send({ type: 'push', ts: base + 12000 + attempt * 10000 + i * 500, frameId: 301 + attempt * 10 + i, amp: 20 });
+      const s = await callTool(rpc, 'get_alert_status');
+      return s.counts.raised >= 1 ? s : null;
+    }, 'alert never fired');
+    assert.equal(status.counts.raised, 1, 'three loud frames inside one cooldown raise a single alert');
+    assert.ok(status.counts.suppressed >= 1, 'the rest of the burst is suppressed by the cooldown');
+    assert.equal(status.counts.notified, 1);
+    assert.equal(notifications.filter((msg) => msg.method === 'notifications/message').length, 1,
+      'the alert must reach the client as a notification');
+    const notice = notifications.find((msg) => msg.method === 'notifications/message');
+    assert.equal(notice.params.level, 'warning');
+    assert.equal(notice.params.data.type, 'vibration_alert');
+    assert.ok(notice.params.data.pga >= 10);
+    assert.ok(notice.params.data.frameId >= 301);
+
+    const delivered = await waitUntil(async () => {
+      const s = await callTool(rpc, 'get_alert_status');
+      return s.counts.webhookOk === 1 ? s : null;
+    }, 'webhook never delivered');
+    assert.equal(delivered.counts.webhookOk, 1, 'the webhook must be POSTed once');
+    assert.equal(delivered.counts.webhookFailed, 0);
+
+    const listed = await callTool(rpc, 'list_alerts', { limit: 1 });
+    assert.equal(listed.total, 1);
+    assert.equal(listed.hasMore, false);
+    assert.ok(listed.alerts[0].frameId >= 301);
+    assert.ok(listed.alerts[0].pga >= 10);
+    assert.equal((await callTool(rpc, 'clear_alerts')).cleared, 1);
+    const afterClear = await callTool(rpc, 'get_alert_status');
+    assert.equal(afterClear.alertCount, 0);
+    assert.equal(afterClear.rule.threshold, 10, 'clearing the alerts keeps the rule');
+    assert.equal(afterClear.counts.raised, 1, 'counters are cumulative, not reset by clearing');
+    const cleared = await callTool(rpc, 'set_alert_rule', { clear: true });
+    assert.equal(cleared.cleared, true);
+    assert.equal((await callTool(rpc, 'get_alert_status')).rule, null);
+
     console.log('OK live stream tests');
   } finally {
     worker.stdin.end();
@@ -234,6 +303,7 @@ async function fakeServer(control) {
   let boot = '0123abcd';
   let nextConnection = null;
   const listeners = new Set();
+  const webhooks = [];
   const text = (value) => Buffer.concat([Buffer.from([Buffer.byteLength(value)]), Buffer.from(value)]);
   const info = Buffer.concat([
     Buffer.from([0x32, 1, 0x78, 0x56, 0x34, 0x12]), // INFO v1 and boot ID
@@ -244,8 +314,8 @@ async function fakeServer(control) {
   const crc = Buffer.alloc(2);
   crc.writeUInt16LE(crc16(info));
   const infoFrame = `event: info\ndata: ${Buffer.concat([info, crc]).toString('base64')}\n\n`;
-  const sseFrame = ({ ts, frameId }) => {
-    const bytes = encodeDataFrame(ts, samples(ts), 12.3, 0.42);
+  const sseFrame = ({ ts, frameId, amp = 1.5 }) => {
+    const bytes = encodeDataFrame(ts, samples(ts, 25, amp), 12.3, 0.42);
     return `event: message\nid: ${frameId}\ndata: ${Buffer.from(bytes).toString('base64')}\n\n`;
   };
 
@@ -264,6 +334,12 @@ async function fakeServer(control) {
 
   globalThis.fetch = async (url, opts = {}) => {
     const target = new URL(String(url));
+    // The alert webhook is posted by the server, so the fake device answers it.
+    if (target.hostname === 'hooks.test') {
+      if ((opts.method || 'GET').toUpperCase() !== 'POST') return json({ error: 'POST only' }, 405);
+      try { webhooks.push(JSON.parse(String(opts.body ?? '{}'))); } catch { webhooks.push(null); }
+      return json({ ok: true });
+    }
     if (target.pathname === '/settings') {
       if ((opts.method || 'GET').toUpperCase() === 'POST') {
         if (!opts.headers || opts.headers['x-es-settings'] !== '1') return json({ error: 'missing X-ES-Settings' }, 403);

@@ -94,6 +94,16 @@ export const ANALYSIS_TOOLS = [
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
     ...cadence, ...trigger,
   }),
+  tool('match_earthquakes', 'Compare detected vibration candidates with earthquake reports the caller supplies (origin time, magnitude, optional epicentre). Reports travel as arguments, so this works offline and with any source. A match means the timing is consistent, not that the earthquake is confirmed.', {
+    ...range, ...cadence, ...trigger,
+    reports: {
+      type: 'array',
+      description: 'Reports: [{id?,time,magnitude?,lat?,lon?,depthKm?,place?,source?}]. time is the origin time (ISO with zone or epoch ms).',
+    },
+    toleranceMs: integer(1000, 3600000, 120000, 'Maximum absolute difference between the predicted and the detected start, in ms.'),
+    stationLat: { type: 'number', minimum: -90, maximum: 90, description: 'Station latitude; together with stationLon it enables distance and travel-time prediction.' },
+    stationLon: { type: 'number', minimum: -180, maximum: 180, description: 'Station longitude; together with stationLat it enables distance and travel-time prediction.' },
+  }),
 ];
 
 function timestamp(value) {
@@ -854,9 +864,124 @@ function uptimeAnalysis(db, o) {
     maxUptimeS, lastUptimeS, warnings };
 }
 
+const EARTH_RADIUS_KM = 6371;
+const P_VELOCITY_KMS = 6.5;
+const S_VELOCITY_KMS = 3.5;
+const MAX_REPORTS = 500;
+
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLon = (lon2 - lon1) * rad;
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * EARTH_RADIUS_KM * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+// Reports come from the caller, so anything malformed has to be rejected with a
+// message that names the entry instead of quietly matching the wrong origin.
+function parseReports(list, o) {
+  if (!Array.isArray(list) || !list.length) throw new Error('reports must be a non-empty array');
+  if (list.length > MAX_REPORTS) throw new Error(`reports must hold at most ${MAX_REPORTS} entries`);
+  const hasStation = Number.isFinite(o.stationLat) && Number.isFinite(o.stationLon);
+  return list.map((report, index) => {
+    if (!report || typeof report !== 'object' || Array.isArray(report)) throw new Error(`reports[${index}] must be an object`);
+    if (report.time === undefined) throw new Error(`reports[${index}].time is required`);
+    const origin = timestamp(report.time);
+    const lat = report.lat == null ? null : Number(report.lat);
+    const lon = report.lon == null ? null : Number(report.lon);
+    if (lat !== null && (!Number.isFinite(lat) || lat < -90 || lat > 90)) throw new Error(`reports[${index}].lat must be between -90 and 90`);
+    if (lon !== null && (!Number.isFinite(lon) || lon < -180 || lon > 180)) throw new Error(`reports[${index}].lon must be between -180 and 180`);
+    const magnitude = report.magnitude == null ? null : Number(report.magnitude);
+    if (magnitude !== null && !Number.isFinite(magnitude)) throw new Error(`reports[${index}].magnitude must be a number`);
+    const depthKm = report.depthKm == null ? null : Number(report.depthKm);
+    if (depthKm !== null && !Number.isFinite(depthKm)) throw new Error(`reports[${index}].depthKm must be a number`);
+    const distanceKm = hasStation && lat !== null && lon !== null ? haversineKm(o.stationLat, o.stationLon, lat, lon) : null;
+    // Shaking arrives with the S wave. Without an epicentre the origin time is the
+    // only prediction available, which is why the station coordinates are optional.
+    const travelMs = distanceKm === null ? 0 : Math.round((distanceKm / S_VELOCITY_KMS) * 1000);
+    return {
+      id: report.id == null ? `report-${index + 1}` : String(report.id),
+      origin: iso(origin), originMs: origin,
+      magnitude, depthKm, lat, lon,
+      place: report.place == null ? null : String(report.place),
+      source: report.source == null ? null : String(report.source),
+      distanceKm: distanceKm === null ? null : +distanceKm.toFixed(1),
+      travelMs, predictedStart: iso(origin + travelMs), predictedStartMs: origin + travelMs,
+    };
+  });
+}
+
+function matchEarthquakes(db, o) {
+  const { detection } = scan(db, o, true);
+  const reports = parseReports(o.reports, o);
+  const hasStation = Number.isFinite(o.stationLat) && Number.isFinite(o.stationLon);
+  const candidates = detection.events.map(event => ({ ...event, startMs: Date.parse(event.start) }));
+
+  // Closest pairs first, each candidate and each report used once: the same greedy
+  // pairing a person does when reading a station record against a report list.
+  const pairs = [];
+  for (const [i, candidate] of candidates.entries()) {
+    for (const [j, report] of reports.entries()) {
+      const deltaMs = candidate.startMs - report.predictedStartMs;
+      if (Math.abs(deltaMs) <= o.toleranceMs) pairs.push({ i, j, deltaMs });
+    }
+  }
+  pairs.sort((a, b) => Math.abs(a.deltaMs) - Math.abs(b.deltaMs) || a.i - b.i || a.j - b.j);
+  const eventMatch = new Map();
+  const reportMatch = new Map();
+  for (const pair of pairs) {
+    if (eventMatch.has(pair.i) || reportMatch.has(pair.j)) continue;
+    const report = reports[pair.j];
+    eventMatch.set(pair.i, {
+      reportId: report.id, origin: report.origin, magnitude: report.magnitude,
+      distanceKm: report.distanceKm, travelMs: report.travelMs,
+      deltaMs: pair.deltaMs, predictedStart: report.predictedStart,
+    });
+    reportMatch.set(pair.j, {
+      start: candidates[pair.i].start, maxPga: candidates[pair.i].maxPga,
+      deltaMs: pair.deltaMs,
+    });
+  }
+  const offsets = [...eventMatch.values()].map(match => match.deltaMs);
+  const mean = offsets.length ? offsets.reduce((sum, value) => sum + value, 0) / offsets.length : null;
+  const meanAbs = offsets.length ? offsets.reduce((sum, value) => sum + Math.abs(value), 0) / offsets.length : null;
+  return {
+    toleranceMs: o.toleranceMs,
+    station: hasStation ? { lat: o.stationLat, lon: o.stationLon, sVelocityKms: S_VELOCITY_KMS, pVelocityKms: P_VELOCITY_KMS } : null,
+    method: detection.method,
+    ...(detection.method === 'sta_lta'
+      ? { ratio: detection.ratio, staFrames: detection.staFrames, ltaFrames: detection.ltaFrames }
+      : { threshold: detection.threshold }),
+    events: candidates.map((candidate, i) => {
+      const { startMs, ...event } = candidate;
+      return { ...event, match: eventMatch.get(i) ?? null };
+    }),
+    reports: reports.map((report, j) => {
+      const { originMs, predictedStartMs, ...rest } = report;
+      return { ...rest, matched: reportMatch.has(j), ...(reportMatch.has(j) ? { match: reportMatch.get(j) } : {}) };
+    }),
+    summary: {
+      candidates: candidates.length,
+      matched: eventMatch.size,
+      unmatchedCandidates: candidates.length - eventMatch.size,
+      reports: reports.length,
+      unmatchedReports: reports.length - reportMatch.size,
+      toleranceMs: o.toleranceMs,
+      travelTimeUsed: reports.some(report => report.distanceKm !== null),
+      meanOffsetMs: mean === null ? null : Math.round(mean),
+      meanAbsOffsetMs: meanAbs === null ? null : Math.round(meanAbs),
+      // A single station can show that the timing agrees, never that the ground
+      // motion came from that earthquake.
+      caveat: 'Time agreement only: one station cannot confirm an earthquake or its location.',
+    },
+  };
+}
+
 export function analyze(db, name, o) {
   const bounds = { from: iso(o.from), to: iso(o.to) };
   switch (name) {
+    case 'match_earthquakes': return { ...bounds, ...matchEarthquakes(db, o) };
     case 'get_history_stats': return { ...bounds, ...stats(db, o, scan(db, o, false).quality) };
     case 'get_history_trend': return { ...bounds, ...trend(db, o) };
     case 'query_status_history': return { ...bounds, ...statusHistory(db, o) };

@@ -13,8 +13,10 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_health_report', 'get_noise_baseline', 'detect_events', 'get_spectrum', 'get_band_energy',
   'get_event_detail', 'get_event_comparison', 'get_storage_forecast', 'get_sensor_uptime_analysis',
   'get_waveform_summary', 'get_polarization', 'get_daily_report'];
+const quakeNames = ['match_earthquakes'];
 const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event'];
-const names = [...analysisNames, ...eventNames];
+const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
+const names = [...analysisNames, ...quakeNames, ...eventNames, ...alertNames];
 const date = '2025-01-01';
 const start = Date.parse(`${date}T00:00:00+08:00`);
 const range = { from: start, to: start + 120000 };
@@ -56,10 +58,11 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 35);
+    assert.equal(new Set(tools).size, 40);
     const argsFor = name => name === 'get_daily_report' ? { date }
+      : name === 'match_earthquakes' ? { ...range, threshold: 8, reports: [{ id: 't', time: new Date(start + 500).toISOString(), magnitude: 4 }] }
       : name === 'get_event_comparison' ? { ...range, compareFrom: start + 60000 } : range;
-    for (const name of analysisNames) {
+    for (const name of [...analysisNames, ...quakeNames]) {
       assert.ok(tools.includes(name));
       const result = await tool(name, argsFor(name));
       assert.ok(!result.isError, result.content[0].text);
@@ -70,6 +73,22 @@ async function exerciseServer(file) {
       assert.doesNotMatch(JSON.stringify(data), /private-ssid|chipId|hostname|bssid/i);
     }
     for (const name of eventNames) assert.ok(tools.includes(name), `${name} must be advertised`);
+    // Alerts are live state, not history: they answer with their own rule and
+    // counters, so they get their own assertions instead of the range check.
+    for (const name of alertNames) {
+      assert.ok(tools.includes(name), `${name} must be advertised`);
+      const result = await tool(name, name === 'set_alert_rule' ? { threshold: 8 } : {});
+      assert.ok(!result.isError, result.content[0].text);
+      assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+    }
+    const rule = (await tool('set_alert_rule', { threshold: 9, cooldownMs: 1000 })).structuredContent;
+    assert.equal(rule.rule.threshold, 9);
+    assert.equal(rule.rule.cooldownMs, 1000);
+    const alertStatus = (await tool('get_alert_status', {})).structuredContent;
+    assert.equal(alertStatus.rule.threshold, 9);
+    assert.equal(alertStatus.counts.raised, 0, 'no frames arrive in this harness, so nothing fires');
+    assert.equal((await tool('clear_alerts', {})).structuredContent.cleared, 0);
+    assert.equal((await tool('set_alert_rule', { clear: true })).structuredContent.cleared, true);
     if (file) {
       assert.equal((await tool('query_status_history', range)).structuredContent.count, 2); // [start, start + 120s)
       // The file path must survive the worker boundary or disk figures vanish.
@@ -362,6 +381,88 @@ function testEventTools() {
   } finally { store.close(); }
 }
 
+function testEarthquakeMatching() {
+  // Two peaks a minute apart so the detector reports them separately, and one
+  // report per peak: each candidate and each report may be used only once.
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  const second = start + 60000;
+  try {
+    const push = (offsetMs, pga) => store.insertFrame({ receivedAt: start + offsetMs, ts: start + offsetMs - 10,
+      frameId: offsetMs / 500, x: [pga], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+    push(0, 1); push(1000, 9); push(2000, 2); push(60000, 10); push(61000, 2);
+    store.flush();
+    const base = { from: start, to: start + 120000, threshold: 8, toleranceMs: 30000 };
+    const matchedEvent = (result, reportId) => result.events.find(event => event.match?.reportId === reportId);
+
+    // Without a station the origin time is the prediction, so an exact hit is 0.
+    const plain = store.runAnalysis('match_earthquakes', { ...base, reports: [
+      { id: 'A', time: new Date(start + 1000).toISOString(), magnitude: 5.1 },
+      { id: 'B', time: new Date(second).toISOString(), magnitude: 4.2 },
+    ]});
+    assert.equal(plain.summary.candidates, 2);
+    assert.equal(plain.summary.matched, 2);
+    assert.equal(plain.summary.unmatchedReports, 0);
+    assert.equal(plain.summary.travelTimeUsed, false);
+    assert.equal(plain.summary.meanAbsOffsetMs, 0);
+    assert.equal(plain.station, null);
+    assert.match(plain.summary.caveat, /cannot confirm/);
+    assert.equal(matchedEvent(plain, 'A').match.deltaMs, 0);
+    assert.equal(matchedEvent(plain, 'B').match.deltaMs, 0);
+    assert.equal(plain.reports[0].matched, true);
+    assert.equal(plain.reports[0].origin, new Date(start + 1000).toISOString());
+
+    // With a station the prediction moves to the S-wave arrival, so the same
+    // report only lines up once its travel time is accounted for.
+    const site = { stationLat: 25.03, stationLon: 121.56 };
+    const epicentre = { lat: 24.1, lon: 121.6 };
+    const early = store.runAnalysis('match_earthquakes', { ...base, ...site, toleranceMs: 5000, reports: [
+      { id: 'C', time: new Date(second).toISOString(), lat: epicentre.lat, lon: epicentre.lon, magnitude: 6, depthKm: 15 },
+    ]});
+    assert.equal(early.summary.matched, 0, 'a report cannot match before its shaking arrives');
+    assert.ok(early.reports[0].distanceKm > 100 && early.reports[0].distanceKm < 110, `distance ${early.reports[0].distanceKm}`);
+    const travelMs = early.reports[0].travelMs;
+    assert.ok(travelMs > 25000 && travelMs < 35000, `travel ${travelMs}`);
+
+    const timed = store.runAnalysis('match_earthquakes', { ...base, ...site, toleranceMs: 5000, reports: [
+      { id: 'D', time: new Date(second - travelMs).toISOString(), lat: epicentre.lat, lon: epicentre.lon, magnitude: 6 },
+    ]});
+    assert.equal(timed.summary.matched, 1);
+    assert.equal(timed.summary.travelTimeUsed, true);
+    assert.equal(timed.station.lat, site.stationLat);
+    const hit = matchedEvent(timed, 'D');
+    assert.ok(Math.abs(hit.match.deltaMs) <= 500, `delta ${hit.match.deltaMs}`);
+    assert.equal(hit.match.distanceKm, early.reports[0].distanceKm);
+
+    // Out of tolerance: nothing is claimed and no average is invented.
+    const late = store.runAnalysis('match_earthquakes', { ...base, reports: [{ id: 'E', time: new Date(start + 300000).toISOString() }] });
+    assert.equal(late.summary.matched, 0);
+    assert.equal(late.summary.unmatchedReports, 1);
+    assert.equal(late.summary.unmatchedCandidates, 2);
+    assert.equal(late.summary.meanOffsetMs, null);
+
+    // Two reports about the same shake: the closer one wins, the other stays free.
+    const greedy = store.runAnalysis('match_earthquakes', { ...base, reports: [
+      { id: 'offbyone', time: new Date(start + 1001).toISOString() },
+      { id: 'exact', time: new Date(start + 1000).toISOString() },
+    ]});
+    assert.equal(greedy.summary.matched, 1);
+    assert.equal(greedy.summary.unmatchedReports, 1);
+    assert.equal(greedy.events.find(event => event.match).match.reportId, 'exact');
+
+    // Caller input is validated before anything is matched.
+    assert.equal(analysisOptions('match_earthquakes', { reports: [{ time: start }] }).toleranceMs, 120000);
+    for (const [args, expected] of [
+      [{ reports: [] }, /non-empty array/],
+      [{ reports: [{ magnitude: 4 }] }, /time is required/],
+      [{ reports: [{ time: start, lat: 99 }] }, /lat must be between/],
+      [{ reports: [{ time: start, lon: 181 }] }, /lon must be between/],
+      [{ reports: [{ time: start, magnitude: 'big' }] }, /magnitude must be a number/],
+      [{ reports: Array.from({ length: 501 }, () => ({ time: start })) }, /at most 500/],
+      [{ reports: [null] }, /must be an object/],
+    ]) assert.throws(() => store.runAnalysis('match_earthquakes', { ...base, ...args }), expected);
+  } finally { store.close(); }
+}
+
 function testWaveformAndPolarization() {
   // One 5 Hz sine of amplitude 1.5, moved between the axes, so the envelope and
   // the polarization geometry can both be checked against a known answer.
@@ -445,7 +546,7 @@ if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
   await import('./server.mjs');
 } else {
-  assert.deepEqual(ANALYSIS_TOOLS.map(t => t.name), analysisNames);
+  assert.deepEqual(ANALYSIS_TOOLS.map(t => t.name), [...analysisNames, ...quakeNames]);
   assert.deepEqual(EVENT_TOOLS.map(t => t.name), ['save_events', 'list_events', 'get_event', 'replay_event']);
   assert.deepEqual(EVENT_TOOLS.find(t => t.name === 'get_event').inputSchema.required, ['eventId']);
   assert.equal(EVENT_TOOLS.find(t => t.name === 'replay_event').inputSchema.properties.includeWaveform.type, 'boolean');
@@ -480,6 +581,7 @@ if (!isMainThread) {
       testLargeRange();
       testSpectrum();
       testEventTools();
+      testEarthquakeMatching();
       testWaveformAndPolarization();
       testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
