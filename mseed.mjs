@@ -90,12 +90,14 @@ function buildRecord({ seq, trace, startMs, samples }) {
 }
 
 export function createMseedWriter({
-  outPath, rate = 50, network = "ES", station = "ESNET", location = "00",
+  outPath = null, sink = null, rate = 50, network = "ES", station = "ESNET", location = "00",
   channels = ["SNZ", "SNN", "SNE"], axes = ["z", "y", "x"],
 } = {}) {
-  if (!outPath) throw new Error("outPath is required");
+  // Either write to a file or push records into a caller supplied sink, which
+  // is how the FDSN dataselect service answers an HTTP request in memory.
+  if (!outPath && !sink) throw new Error("outPath or sink is required");
   const stepMs = 1000 / rate;
-  const fd = fs.openSync(outPath, "wx");
+  const fd = outPath ? fs.openSync(outPath, "wx") : null;
   const traces = channels.map((channel) => ({ channel, network, station, location, rate }));
   const accs = traces.map(() => ({ startMs: null, samples: [] }));
   let records = 0, samples = 0, bytes = 0, seq = 0;
@@ -105,7 +107,7 @@ export function createMseedWriter({
     const acc = accs[i];
     if (!acc.samples.length) { acc.startMs = null; return; }
     const buf = buildRecord({ seq: ++seq, trace: traces[i], startMs: acc.startMs, samples: acc.samples });
-    fs.writeSync(fd, buf);
+    if (sink) sink.write(buf); else fs.writeSync(fd, buf);
     records++;
     bytes += buf.length;
     acc.samples = [];
@@ -143,7 +145,7 @@ export function createMseedWriter({
     if (closed) return { path: outPath, records, samples, bytes, traces };
     for (let i = 0; i < traces.length; i++) flush(i);
     closed = true;
-    fs.closeSync(fd);
+    if (fd !== null) fs.closeSync(fd);
     return { path: outPath, records, samples, bytes, traces };
   };
 

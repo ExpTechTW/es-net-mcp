@@ -20,6 +20,7 @@
 //   ES_NET_DB_RETENTION_DAYS  history retention in days (default 7, 0 = keep forever)
 // Zero dependencies: Node >=18 built-ins only (fetch + ReadableStream). Local history needs node:sqlite (Node >=22.5).
 import fs from "node:fs";
+import os from "node:os";
 import { decodeFrame, intensityBucket, redact, maskId, maskIp } from "./decode.mjs";
 import { buildDashboard, waveStats as waveStatsLocal, intensityHistory as intensityHistoryLocal, authLabel, phyLabel, reasonLabel, rssiLevel, taskStateLabel, transportLabel } from "./dashboard.mjs";
 import { openStoreSafe, defaultDbPath } from "./db.mjs";
@@ -29,6 +30,7 @@ import { ALERT_TOOLS, createAlerts } from './alerts.mjs';
 import { loadConfig, validateArgs } from './config.mjs';
 import { fetchStationTable, findStation, buildStationXml, stationXmlPath, writeStationXml, STATION_TABLE_URL, DEFAULT_CHANNELS } from "./stationxml.mjs";
 import { stationFromDeviceId } from "./mseed.mjs";
+import { createFdsnService, CHANNEL_AXES } from "./fdsn.mjs";
 
 const VERSION = (() => {
   try { return JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8")).version || "0.0.0"; }
@@ -71,10 +73,12 @@ function parseArgs(argv) {
     if (key === "--no-db-identity") { out["db-identity"] = "false"; continue; }
     if (key === "--url" || key === "--ip" || key === "--host" || key === "--db" || key === "--db-retention-days"
       || key === "--history-cap" || key === "--stall-ms" || key === "--analysis-workers"
-      || key === "--analysis-timeout-ms" || key === "--config") {
+      || key === "--analysis-timeout-ms" || key === "--config" || key === "--fdsn-port" || key === "--fdsn-host") {
       out[key.slice(2)] = val;
       if (eq < 0) i++;
     }
+    if (key === "--fdsn") { out.fdsn = "true"; continue; }
+    if (key === "--no-fdsn") { out.fdsn = "false"; continue; }
   }
   return out;
 }
@@ -221,6 +225,120 @@ function dbDisplayPath() {
   const home = process.env.USERPROFILE || process.env.HOME;
   return home && p.toLowerCase().startsWith(home.toLowerCase()) ? `~${p.slice(home.length)}` : p;
 }
+
+// ---------------- FDSN web services (opt-in) ----------------
+// A small HTTP service that answers fdsnws station/dataselect/availability from
+// the local history, so ObsPy, Swarm or SeisComP can query it like a data centre.
+const FDSN_ENABLED = (() => {
+  const pick = CLI.fdsn ?? process.env.ES_NET_FDSN ?? config.fdsn;
+  if (pick == null || pick === "") return false;
+  return !/^(0|false|off|no)$/i.test(String(pick));
+})();
+const FDSN_PORT = (() => {
+  const n = Number(CLI['fdsn-port'] ?? process.env.ES_NET_FDSN_PORT ?? config['fdsn-port']);
+  return Number.isSafeInteger(n) && n > 0 && n < 65536 ? n : 3030;
+})();
+const FDSN_HOST = String(CLI['fdsn-host'] ?? process.env.ES_NET_FDSN_HOST ?? config['fdsn-host'] ?? "0.0.0.0");
+const FDSN_NETWORK = "ES";
+const FDSN_GAP_MS = 1500; // longer than the 500 ms frame interval: a real gap
+
+// The bind address is often 0.0.0.0, which is not something a client can dial;
+// report a usable LAN address so the tool output can be pasted into ObsPy.
+function fdsnLanUrl(port) {
+  try {
+    if (FDSN_HOST !== "0.0.0.0") return `http://${FDSN_HOST}:${port}/fdsnws/`;
+    for (const list of Object.values(os.networkInterfaces())) {
+      for (const entry of list ?? []) {
+        if (entry.family === "IPv4" && !entry.internal) return `http://${entry.address}:${port}/fdsnws/`;
+      }
+    }
+  } catch { /* fall through */ }
+  return `http://127.0.0.1:${port}/fdsnws/`;
+}
+
+let fdsnContext = { at: 0, value: null };
+async function fdsnStationContext({ maxAgeMs = 60000 } = {}) {
+  if (fdsnContext.value && Date.now() - fdsnContext.at < maxAgeMs) return fdsnContext.value;
+  if (!state.info) await waitFor(() => !!state.info, 5000);
+  const deviceId = state.info?.chipId ?? null;
+  const station = stationFromDeviceId(deviceId) ?? "ESNET";
+  let tableRow = null;
+  try { tableRow = findStation(await fetchStationTable({}), deviceId ?? station); } catch { /* table is optional */ }
+  const latitude = tableRow?.lat;
+  const longitude = tableRow?.lon;
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+    throw new Error(`no station coordinates for ${station}; the public station table has no entry for this device`);
+  }
+  let host = null;
+  try { host = new URL(state.activeUrl || DEVICE_URLS[0]).hostname; } catch { host = null; }
+  const value = {
+    deviceId, station, tableRow, latitude, longitude, host,
+    network: FDSN_NETWORK, location: "00", channels: DEFAULT_CHANNELS,
+    sampleRate: state.info?.sampleHz > 0 ? state.info.sampleHz : 50,
+  };
+  fdsnContext = { at: Date.now(), value };
+  return value;
+}
+
+async function fdsnAvailability({ fromMs, toMs }) {
+  if (!store.enabled) throw new Error("local database disabled");
+  const stats = store.stats();
+  const coverFrom = fromMs ?? (stats.firstFrameAt ? Date.parse(stats.firstFrameAt) : null);
+  const coverTo = toMs ?? (stats.lastFrameAt ? Date.parse(stats.lastFrameAt) : null);
+  if (coverFrom == null || coverTo == null) return { spans: [], fromMs: Date.now() - 60000, toMs: Date.now() };
+  const meta = await fdsnStationContext();
+  const frameMs = 1000 / meta.sampleRate;
+  const spans = [];
+  let open = null;
+  const pageSize = 5000;
+  for (let offset = 0; offset < 500000; offset += pageSize) {
+    const rows = store.query({ fromMs: coverFrom, toMs: coverTo + 1, order: "asc", limit: pageSize, offset });
+    for (const row of rows) {
+      const start = row.receivedAt;
+      const end = start + (row.count || 0) * frameMs;
+      if (open == null) open = { startMs: start, endMs: end };
+      else if (start - open.endMs > FDSN_GAP_MS) { spans.push(open); open = { startMs: start, endMs: end }; }
+      else open.endMs = end;
+    }
+    if (rows.length < pageSize) break;
+  }
+  if (open) spans.push(open);
+  return { spans, fromMs: coverFrom, toMs: coverTo };
+}
+
+async function fdsnFrames({ fromMs, toMs, limit }) {
+  if (!store.enabled) throw new Error("local database disabled");
+  const cap = Number.isSafeInteger(limit) && limit > 0 ? limit : 20000;
+  const pageSize = 2000;
+  const frames = [];
+  let truncated = false;
+  for (let offset = 0; offset < cap; offset += pageSize) {
+    const rows = store.query({ fromMs, toMs: toMs + 1, order: "asc", includeWaveform: true, limit: pageSize, offset });
+    frames.push(...rows);
+    if (frames.length >= cap) { truncated = true; break; }
+    if (rows.length < pageSize) break;
+  }
+  return { frames: frames.slice(0, cap), truncated };
+}
+
+const fdsn = FDSN_ENABLED
+  ? createFdsnService({
+      port: FDSN_PORT, host: FDSN_HOST, network: FDSN_NETWORK,
+      stationMeta: fdsnStationContext,
+      stationXml: async (level) => {
+        const meta = await fdsnStationContext();
+        return buildStationXml({
+          deviceId: meta.deviceId, station: meta.station, network: meta.network, location: meta.location,
+          channels: meta.channels, sampleRate: meta.sampleRate,
+          latitude: meta.latitude, longitude: meta.longitude,
+          seedlinkHost: meta.host, tableRow: meta.tableRow, siteName: null,
+        });
+      },
+      frames: fdsnFrames,
+      availability: fdsnAvailability,
+      log: (m) => process.stderr.write(`[es-net-mcp] ${m}\n`),
+    })
+  : null;
 
 // Live threshold alerts. The notification path is the stdio JSON-RPC stream, and
 // the optional webhook lets a headless setup react without an MCP client.
@@ -855,6 +973,21 @@ async function callTool(name, args) {
           reason: store.reason || null,
           identity: !!DB_IDENTITY,
         },
+        fdsn: fdsn ? {
+          enabled: true,
+          host: FDSN_HOST,
+          port: fdsn.port,
+          url: `http://${FDSN_HOST === "0.0.0.0" ? "127.0.0.1" : FDSN_HOST}:${fdsn.port}/fdsnws/`,
+          lanUrl: fdsnLanUrl(fdsn.port),
+          network: FDSN_NETWORK,
+          requests: fdsn.stats.requests,
+          stationRequests: fdsn.stats.station,
+          dataselectRequests: fdsn.stats.dataselect,
+          availabilityRequests: fdsn.stats.availability,
+          bytes: fdsn.stats.bytes,
+          errors: fdsn.stats.errors,
+          startedAt: fdsn.stats.startedAt,
+        } : { enabled: false, port: FDSN_PORT, hint: "start with --fdsn (or ES_NET_FDSN=1) to serve /fdsnws/" },
       };
     }
     case "get_dashboard": {
@@ -1118,8 +1251,10 @@ process.stdin.on("data", (chunk) => {
 process.stderr.write(`[es-net-mcp] starting, redact=${REDACT_ENABLED}, urls=${displayUrls(DEVICE_URLS).join(" -> ")}\n`);
 if (store.enabled) process.stderr.write(`[es-net-mcp] history db: ${dbDisplayPath()} (retention ${DB_RETENTION_DAYS}d)\n`);
 else process.stderr.write(`[es-net-mcp] history db disabled: ${store.reason}\n`);
-const shutdown = () => { state.shuttingDown = true; state.abort?.abort(); store.close?.(); };
+const shutdown = () => { state.shuttingDown = true; state.abort?.abort(); store.close?.(); fdsn?.stop?.(); };
 process.on("exit", shutdown);
 process.on("SIGINT", () => { shutdown(); process.exit(0); });
 process.on("SIGTERM", () => { shutdown(); process.exit(0); });
+if (fdsn) fdsn.start().catch((e) => process.stderr.write(`[es-net-mcp] fdsn failed to start: ${e && e.message || e}\n`));
+else process.stderr.write(`[es-net-mcp] fdsn disabled (--fdsn to serve /fdsnws/ on port ${FDSN_PORT})\n`);
 connectLoop().catch((e) => noteError("fatal", e));

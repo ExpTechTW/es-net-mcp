@@ -308,6 +308,30 @@ CSV 欄位固定為 `tsIso, receivedAtIso, frameId, count, intensity, a, pga, rm
 
 `export_stationxml` 產生客戶端要的 FDSN StationXML 1.1。座標來源是公開測站表 `https://static.core.exptech.dev/resource/station`（CSV，欄位 `loc_code,id,lat,lon,floor,code,net,time,work`），以裝置 chip ID 精確比對，比不到時改用站碼（ID 末五碼）比對；也可直接傳 `latitude`／`longitude`，或 `station`、`network`、`location`、`channels`、`sampleRate`、`elevation`、`depth`、`sensitivity`、`site` 覆寫。測站表沒有高程，預設 `0`。產出的檔案在 `<temp>/es-net-stationxml-<站碼>-<毫秒>.xml`，測站與每個頻道都帶座標、方位角（Z 為 −90° 傾角）、取樣率與儀器靈敏度（預設 100000 counts/(m/s²)，即 1 count = 0.001 gal），並以註解記下測站表其他欄位與 SeedLink 位址。
 
+### FDSN 服務（fdsnws）
+
+加上 `--fdsn`（或環境變數 `ES_NET_FDSN=1`）會啟動一個輕量 HTTP 服務，預設埠 **3030**（`--fdsn-port`／`ES_NET_FDSN_PORT`），預設綁 `0.0.0.0` 讓區網可用（`--fdsn-host`／`ES_NET_FDSN_HOST` 可改成只綁 `127.0.0.1`）。它完全用本機 SQLite 歷史回答，所以能查的範圍就是保留期內的資料。
+
+| 服務 | 路徑 | 回什麼 | 什麼時候用 |
+|---|---|---|---|
+| station | `/fdsnws/station/1/query` | StationXML：測站與頻道中繼資料、座標、取樣率、靈敏度 | 客戶端先問「這台裝置有哪些頻道、在哪裡」 |
+| dataselect | `/fdsnws/dataselect/1/query` | miniSEED 波形檔（資料本身） | 「把 12/14 06:00–06:01 的 SNZ 波形給我」 |
+| availability | `/fdsnws/availability/1/query` | 有資料的時段清單（extent），不含波形 | 先問「哪些時段有資料、哪裡有洞」，再決定抓哪一段 |
+
+三者都有 `/version` 與 `/application.wadl`（ObsPy 建立 `Client` 時會先讀 WADL）。查詢參數同時接受短名（`net`／`sta`／`loc`／`cha`／`starttime`／`endtime`）與長名（`network`／`station`／`location`／`channel`／`start`／`end`）；station 另接受 `minlatitude`／`maxlatitude`／`minlongitude`／`maxlongitude` 與 `level`、`format`，availability 支援 `format=xml|json|text`。參數錯誤回 `400`、查無資料回 `404`（`nodata=204` 改回空內容）、申請超過 20,000 幀回 `413`。
+
+```python
+from obspy.clients.fdsn import Client
+from obspy import UTCDateTime
+c = Client("http://192.168.50.10:3030")
+c.get_webservice_version("station")          # -> [1, 1]
+c.get_stations(level="channel")              # station：ES.686D0.00.SNZ/SNN/SNE
+c.get_waveforms("ES", "686D0", "00", "SNZ",  # dataselect：miniSEED 波形
+                UTCDateTime("2026-12-14T06:00:00"), UTCDateTime("2026-12-14T06:01:00"))
+```
+
+限制：只有本機歷史（受 `--db-retention-days` 影響）、`level=response` 僅提供儀器靈敏度而非完整響應階段、沒有 event 服務、單站。
+
 預設取樣率 50 Hz，可傳 `sampleRate` 指定。檔案使用 4096 位元組記錄及 IEEE float32 編碼，遇時間缺口會另開記錄。回傳另含 `records`、`samples`、`channels`、`sampleRate`、`firstFrameAt`、`lastFrameAt`。以下範例匯出台灣時間一分鐘。
 
 ```json
