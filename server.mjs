@@ -617,7 +617,7 @@ const TOOLS = [
         from: { type: ['string','integer'], description: 'Start time: ISO or epoch ms' },
         to: { type: ['string','integer'], description: 'End time: ISO or epoch ms' },
         timeField: { type: 'string', enum: ['received','device'], default: 'received' },
-        path: { type: "string", description: "Output file path, default <temp>/es-net-history-<ms>.<fmt>" },
+        path: { type: "string", description: "Default <temp>/es-net-history-<ms>.<fmt>. miniSEED includes the device station code before the timestamp." },
         includeWaveform: { type: "boolean", description: "JSONL only: include x/y/z arrays, default false" },
         sampleRate: { type: "number", description: "miniSEED only: sampling rate in Hz, default 50 (the device frame rate)" },
       },
@@ -630,14 +630,14 @@ const TOOLS = [
   },
   {
     name: "export_mseed",
-    description: "Export stored history as a three-axis miniSEED v2.4 file that ObsPy, libmseed and SeisComP can read: 4096-byte records, IEEE float32 payload, channels ES.ESNET..HHZ/HHN/HHE, default 50 Hz. Time gaps close the current record and open a new one, so absolute sample timing stays correct. Returns {path, rows, bytes, records, samples, channels}.",
+    description: "Export three-axis miniSEED v2.4 (4096-byte records, float32, default 50 Hz). Channels ES.<station>.00.SNZ/SNN/SNE use the last five device ID digits, or ESNET if unknown. Returns path, rows, bytes, records, samples and channels.",
     inputSchema: {
       type: "object",
       properties: {
         from: { type: ['string','integer'], description: 'Start time: ISO or epoch ms' },
         to: { type: ['string','integer'], description: 'End time: ISO or epoch ms' },
         timeField: { type: 'string', enum: ['received','device'], default: 'received' },
-        path: { type: "string", description: "Output file path, default <temp>/es-net-history-<ms>.mseed" },
+        path: { type: "string", description: "Output file path, default <temp>/es-net-history-<station>-<ms>.mseed" },
         sampleRate: { type: "number", description: "Sampling rate in Hz, default 50 (the device frame rate)" },
       },
     },
@@ -831,12 +831,14 @@ async function callTool(name, args) {
         frames,
       };
     }
+    case "export_mseed":
     case "export_history": {
       if (!store.enabled) return storeDisabled();
-      const asked = String(args.format || "csv").toLowerCase();
-      const format = asked === "jsonl" ? "jsonl" : asked === "mseed" ? "mseed" : "csv";
+      const format = name === 'export_mseed' ? 'mseed' : args.format ?? 'csv';
+      if (format === 'mseed' && !state.info) await waitFor(() => !!state.info, 1500);
       const r = await store.runAnalysis('export_history', {
         format, fromMs: args.from, toMs: args.to, timeField: args.timeField,
+        deviceId: format === 'mseed' ? state.info?.chipId : undefined,
         outPath: args.path || null, includeWaveform: !!args.includeWaveform,
         sampleRate: Number(args.sampleRate) > 0 ? Number(args.sampleRate) : 50,
       });
@@ -846,14 +848,6 @@ async function callTool(name, args) {
       if (!store.enabled) return storeDisabled();
       const s = store.stats();
       return { ...s, path: dbDisplayPath(), identity: !!DB_IDENTITY };
-    }
-    case "export_mseed": {
-      if (!store.enabled) return storeDisabled();
-      const r = await store.runAnalysis('export_history', {
-        format: 'mseed', fromMs: args.from, toMs: args.to, timeField: args.timeField,
-        outPath: args.path || null, sampleRate: Number(args.sampleRate) > 0 ? Number(args.sampleRate) : 50,
-      });
-      return { ...r, database: dbDisplayPath() };
     }
     case "get_identity": {
       if (!store.enabled) return storeDisabled();

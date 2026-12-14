@@ -8,7 +8,7 @@ import fs from "node:fs";
 import { Worker } from 'node:worker_threads';
 import { analyze, analysisOptions } from './analysis.mjs';
 import { intensityBucket } from './decode.mjs';
-import { createMseedWriter } from './mseed.mjs';
+import { createMseedWriter, stationFromDeviceId } from './mseed.mjs';
 
 let DatabaseSync = null;
 let sqliteError = null;
@@ -183,18 +183,37 @@ function* eachFrame(db, { from, to, column, includeWaveform, pageSize = 2048 }) 
   }
 }
 
+function exportStation(db, range, deviceId, identity) {
+  const live = stationFromDeviceId(deviceId) ?? 'ESNET';
+  if (!identity) return live;
+
+  // net_log uses receive minutes even when the export filters on device time.
+  const { from, to } = range.column === 'recv_at' ? range : db.prepare(
+    'SELECT MIN(recv_at) AS "from", MAX(recv_at) AS "to" FROM frames WHERE ts BETWEEN ? AND ?'
+  ).get(range.from, range.to);
+  if (from == null) return live;
+  const ids = db.prepare(`SELECT DISTINCT UPPER(chip_id) AS id FROM net_log
+    WHERE ts BETWEEN ? AND ? AND chip_id IS NOT NULL AND chip_id <> '' LIMIT 2`)
+    .all(Math.floor(from / 60000) * 60000, to);
+  // A single station label would misattribute a recording spanning two devices.
+  if (ids.length > 1) return 'ESNET';
+  return stationFromDeviceId(ids[0]?.id) ?? live;
+}
+
 const CSV_COLUMNS = ["tsIso", "receivedAtIso", "frameId", "count", "intensity", "a", "pga", "rms_x", "rms_y", "rms_z", "pk_x", "pk_y", "pk_z", "sensorOnline", "sensorError"];
 // Streamed page by page: a multi-day export never builds the whole file in memory.
-export const exportRows = (db, { format = "csv", fromMs, toMs, timeField, outPath = null, includeWaveform = false, limit = 0, sampleRate = 50 } = {}) => {
+export const exportRows = (db, { format = "csv", fromMs, toMs, timeField, outPath = null, includeWaveform = false, limit = 0, sampleRate = 50, deviceId, identity = false } = {}) => {
   const range = timeRange(fromMs, toMs, timeField);
   const requested = String(format).toLowerCase();
   const fmt = requested === "jsonl" ? "jsonl" : requested === "mseed" ? "mseed" : "csv";
-  const target = outPath || path.join(os.tmpdir(), `es-net-history-${Date.now()}.${fmt}`);
+  const station = fmt === 'mseed' ? exportStation(db, range, deviceId, identity) : null;
+  const prefix = station ? `es-net-history-${station}` : 'es-net-history';
+  const target = outPath || path.join(os.tmpdir(), `${prefix}-${Date.now()}.${fmt}`);
 
   // miniSEED needs the waveform and a fixed sampling rate, so it has its own
   // pass over the frames instead of the streaming text writer below.
   if (fmt === "mseed") {
-    const writer = createMseedWriter({ outPath: target, rate: sampleRate });
+    const writer = createMseedWriter({ outPath: target, rate: sampleRate, station });
     let counted = 0, first = null, last = null;
     let summary;
     try {
@@ -211,7 +230,7 @@ export const exportRows = (db, { format = "csv", fromMs, toMs, timeField, outPat
     return {
       path: target, format: fmt, rows: counted, bytes: summary.bytes,
       records: summary.records, samples: summary.samples,
-      channels: summary.traces.map((t) => `${t.network}.${t.station}..${t.channel}`),
+      channels: summary.traces.map((t) => `${t.network}.${t.station}.${t.location}.${t.channel}`),
       sampleRate, firstFrameAt: first, lastFrameAt: last,
     };
   }
@@ -611,7 +630,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       // flag is taken out before validation and put back on the result options.
       const rowIds = name === 'detect_events' && args && args.eventRowIds === true;
       const clean = rowIds ? (({ eventRowIds, ...rest }) => rest)(args) : args;
-      const options = name === 'export_history' ? clean : analysisOptions(name, clean);
+      const options = name === 'export_history' ? { ...clean, identity } : analysisOptions(name, clean);
       if (rowIds) options.eventRowIds = true;
       // The forecast needs the file path and the configured retention, which
       // only the store knows; the worker receives them with the job.
@@ -663,7 +682,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       identity: !!identity,
       insertFrame, insertStatus, insertIdentity, latestIdentity, flush, query, stats, prune, trendPoints,
       insertEvents, listEvents, getEvent, replayEvent,
-      export: options => { flush(); return exportRows(db,options); }, runAnalysis, close,
+      export: options => { flush(); return exportRows(db, { ...options, identity }); }, runAnalysis, close,
     };
   } catch (e) {
     say(`[db] open failed: ${e && e.message || e} (persistence disabled)`);

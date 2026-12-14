@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Worker, isMainThread, parentPort, workerData, MessageChannel } from 'node:worker_threads';
 import { encodeDataFrame, samples } from './fixtures.mjs';
+import { crc16 } from './decode.mjs';
 
 // The server is exercised through its real JSON-RPC streams; only fetch is faked,
 // so a synthetic device can push frames, stall, disconnect and replay at will.
@@ -181,6 +182,12 @@ async function suite() {
     assert.equal(csv.length, exported.rows + 1);
     const jsonl = await callTool(rpc, 'export_history', { format: 'jsonl', path: path.join(dir, 'out.jsonl') });
     assert.equal(jsonl.rows, exported.rows);
+    const channels = ['ES.CDEF1.00.SNZ', 'ES.CDEF1.00.SNN', 'ES.CDEF1.00.SNE'];
+    const mseed = await callTool(rpc, 'export_mseed', { path: path.join(dir, 'out.mseed') });
+    const historyMseed = await callTool(rpc, 'export_history', { format: 'mseed', path: path.join(dir, 'history.mseed') });
+    assert.equal(mseed.rows, exported.rows);
+    assert.deepEqual(mseed.channels, channels);
+    assert.deepEqual(historyMseed.channels, channels);
     const stats = await callTool(rpc, 'get_db_stats');
     assert.ok(stats.bytes > 0 && stats.walBytes >= 0, 'db stats must report file and WAL size');
 
@@ -227,6 +234,16 @@ async function fakeServer(control) {
   let boot = '0123abcd';
   let nextConnection = null;
   const listeners = new Set();
+  const text = (value) => Buffer.concat([Buffer.from([Buffer.byteLength(value)]), Buffer.from(value)]);
+  const info = Buffer.concat([
+    Buffer.from([0x32, 1, 0x78, 0x56, 0x34, 0x12]), // INFO v1 and boot ID
+    text('ES-Pro'), text('test-fw'), text('test-hw'), text('ESP32'),
+    Buffer.from([0, 2, 80, 64]), // chip revision, cores, CPU MHz, flash size
+    Buffer.alloc(6), text('ABCDEF1'), Buffer.from([1]), text('test-idf'), Buffer.from([50]),
+  ]);
+  const crc = Buffer.alloc(2);
+  crc.writeUInt16LE(crc16(info));
+  const infoFrame = `event: info\ndata: ${Buffer.concat([info, crc]).toString('base64')}\n\n`;
   const sseFrame = ({ ts, frameId }) => {
     const bytes = encodeDataFrame(ts, samples(ts), 12.3, 0.42);
     return `event: message\nid: ${frameId}\ndata: ${Buffer.from(bytes).toString('base64')}\n\n`;
@@ -277,6 +294,7 @@ async function fakeServer(control) {
           && target.searchParams.get('fixture') === '1';
         if (!next?.noBoot) listener.send(`: boot ${boot}\r\n`);
         listener.send(`: replay ${replay ? next.range.join('-') : '-'}\r\n\r\n`);
+        listener.send(infoFrame);
         if (replay) for (const frame of next.frames) listener.send(sseFrame(frame));
       },
     });

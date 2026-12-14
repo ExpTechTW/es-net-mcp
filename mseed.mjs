@@ -18,6 +18,12 @@ const ENCODING_FLOAT32 = 4;
 const WORD_ORDER_BIG_ENDIAN = 1;
 const CAPACITY = (RECORD_LENGTH - DATA_OFFSET) / 4; // 1008 float samples
 
+// SEED 2.4 reserves five bytes for the station. Keep the low digits of the
+// device ID, including leading zeroes. Never use a masked ID as a station.
+export function stationFromDeviceId(id) {
+  return typeof id === 'string' && /^[0-9a-f]{5,7}$/i.test(id) ? id.slice(-5).toUpperCase() : null;
+}
+
 function pad(str, len) {
   return String(str ?? "").padEnd(len, " ").slice(0, len);
 }
@@ -84,8 +90,8 @@ function buildRecord({ seq, trace, startMs, samples }) {
 }
 
 export function createMseedWriter({
-  outPath, rate = 50, network = "ES", station = "ESNET", location = "",
-  channels = ["HHZ", "HHN", "HHE"], axes = ["z", "y", "x"],
+  outPath, rate = 50, network = "ES", station = "ESNET", location = "00",
+  channels = ["SNZ", "SNN", "SNE"], axes = ["z", "y", "x"],
 } = {}) {
   if (!outPath) throw new Error("outPath is required");
   const stepMs = 1000 / rate;
