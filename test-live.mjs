@@ -208,6 +208,16 @@ async function suite() {
     assert.equal(mseed.rows, exported.rows);
     assert.deepEqual(mseed.channels, channels);
     assert.deepEqual(historyMseed.channels, channels);
+    const stationXml = await callTool(rpc, 'export_stationxml', { path: path.join(dir, 'station.xml') });
+    assert.equal(stationXml.station, 'CDEF1', 'station code is the last five device ID digits');
+    assert.deepEqual(stationXml.channels, channels);
+    assert.equal(stationXml.latitude, 24.5);
+    assert.equal(stationXml.longitude, 121.5);
+    assert.match(stationXml.seedlink, /^tcp:\/\/device\.local:18000$/);
+    const stationText = fs.readFileSync(stationXml.path, 'utf8');
+    assert.match(stationText, /<Latitude unit="DEGREES">24\.5<\/Latitude>/);
+    assert.match(stationText, /<Station code="CDEF1"/);
+    assert.match(stationText, /SeedLink tcp:\/\/device\.local:18000/);
     const stats = await callTool(rpc, 'get_db_stats');
     assert.ok(stats.bytes > 0 && stats.walBytes >= 0, 'db stats must report file and WAL size');
 
@@ -390,6 +400,11 @@ async function fakeServer(control) {
     }
     if (target.pathname === '/devices') {
       return json({ self: 'ABCDEF1', owner: 'ABCDEF1', devices: [{ id: 'ABCDEF1', model: 'ES-Pro', ip: '192.0.2.7', web: true }] });
+    }
+    // Station coordinates for the FDSN output come from this public CSV table.
+    if (target.hostname === 'static.core.exptech.dev') {
+      return new Response('loc_code,id,lat,lon,floor,code,net,time,work\n3,ABCDEF1,24.5,121.5,2,235,4,2025-12-12,1\n',
+        { status: 200, headers: { 'content-type': 'application/json' } });
     }
     const body = new ReadableStream({
       start(controller) {

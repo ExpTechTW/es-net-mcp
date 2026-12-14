@@ -59,7 +59,7 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 45);
+    assert.equal(new Set(tools).size, 46);
     const argsFor = name => name === 'get_daily_report' ? { date }
       : name === 'match_earthquakes' ? { ...range, threshold: 8, reports: [{ id: 't', time: new Date(start + 500).toISOString(), magnitude: 4 }] }
       : name === 'get_event_comparison' || name === 'compare_periods' ? { ...range, compareFrom: start + 60000 } : range;

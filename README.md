@@ -222,6 +222,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `query_history` | 查本地 SQLite 歷史（重啟不消失）：時間區間內的每幀 intensity/PGA/RMS/峰值，可選帶原始 x/y/z 波形 |
 | `export_history` | 把歷史匯出成 CSV、JSONL 或 **miniSEED** 檔，回傳 `path`、`rows`、`bytes`。未指定 `path` 時寫入系統暫存目錄 |
 | `export_mseed` | 匯出三軸 **miniSEED v2.4**。站碼取裝置 ID 末五碼，頻道為 `ES.<站碼>.00.SNZ/SNN/SNE`，回傳 `records`、`samples`、`channels` |
+| `export_stationxml` | 產生 **FDSN StationXML 1.1**：經緯度取自公開測站表（可用 `latitude`／`longitude` 覆寫），站碼取裝置 ID 末五碼，三軸含方位角／傾角與儀器靈敏度，回傳檔案 `path`、`station`、`latitude`、`longitude`、`seedlink` |
 | `get_db_stats` | 資料庫狀態：引擎、檔案路徑與大小、幀數、首/末幀時間、狀態列數、保留天數 |
 | `get_identity` | 讀 opt-in 的身分紀錄（SSID/BSSID/IP/gateway/DNS/hostname/chipId…）；未開啟時回報如何啟用 |
 | `get_history_stats` | 有效幀數、樣本數、PGA 最小／平均／最大值、P50／P95／P99、峰值時間、震度分布、達 `threshold` 的幀數與估計覆蓋率 |
@@ -283,6 +284,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 這週比上週吵多少 | `compare_periods` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","compareFrom":"2026-01-08T00:00:00+08:00"}` |
 | 警報門檻該設多少才合理 | `get_adaptive_threshold` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","margin":3}` |
 | 感測器是不是卡住或飽和了 | `get_signal_quality` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000}` |
+| 產生 SeedLink 客戶端要的測站中繼資料 | `export_stationxml` | `{"path":"G:/tmp/ES.686D0.xml"}` |
 
 **時間與估計值**
 
@@ -299,6 +301,12 @@ oled_sleep=1&buzz1=2&buzz2=4
 CSV 欄位固定為 `tsIso, receivedAtIso, frameId, count, intensity, a, pga, rms_x, rms_y, rms_z, pk_x, pk_y, pk_z, sensorOnline, sensorError`；選 `format: "jsonl"` 再加 `includeWaveform: true` 才會帶入原始波形。輸出以分頁流式寫入，多日匯出不會把整份檔案放進記憶體。
 
 `export_mseed` 和 `export_history` 的 `format: "mseed"` 使用相同的三軸 miniSEED v2.4 格式。站碼取裝置 ID 末五碼並轉成大寫，位置碼為 `00`。例如裝置 `ABCDEF1` 的頻道為 `ES.CDEF1.00.SNZ`（Z）、`ES.CDEF1.00.SNN`（Y）、`ES.CDEF1.00.SNE`（X）。有啟用身分紀錄時，優先採用匯出時段的裝置 ID，缺少紀錄時使用目前裝置的 INFO。無法取得 ID 或時段內有多個 ID 時，站碼使用 `ESNET`。
+
+**SeedLink 與 FDSN 測站中繼資料**
+
+裝置韌體 `26w50i` 起內建區網 SeedLink 伺服器（TCP `18000`），SeisComP、ObsPy、Swarm、slinktool 可直接連裝置收即時波形，不必經過本伺服器。`INFO STREAMS` 實測回報 station `686D0`、network `ES`、location `00`，三軸 `SNZ`／`SNN`／`SNE`；`INFO CAPABILITIES` 有 `multistation`、`window-extraction`、`info:streams` 等能力。依官方公告，串流為 50 Hz、INT32 miniSEED、1 count = 0.001 gal，每軸每秒一筆、延遲約 1～1.5 秒，一條連線約 1.6 KB/s；不存歷史，從連上後的新資料開始送，最多 2 條連線。
+
+`export_stationxml` 產生客戶端要的 FDSN StationXML 1.1。座標來源是公開測站表 `https://static.core.exptech.dev/resource/station`（CSV，欄位 `loc_code,id,lat,lon,floor,code,net,time,work`），以裝置 chip ID 精確比對，比不到時改用站碼（ID 末五碼）比對；也可直接傳 `latitude`／`longitude`，或 `station`、`network`、`location`、`channels`、`sampleRate`、`elevation`、`depth`、`sensitivity`、`site` 覆寫。測站表沒有高程，預設 `0`。產出的檔案在 `<temp>/es-net-stationxml-<站碼>-<毫秒>.xml`，測站與每個頻道都帶座標、方位角（Z 為 −90° 傾角）、取樣率與儀器靈敏度（預設 100000 counts/(m/s²)，即 1 count = 0.001 gal），並以註解記下測站表其他欄位與 SeedLink 位址。
 
 預設取樣率 50 Hz，可傳 `sampleRate` 指定。檔案使用 4096 位元組記錄及 IEEE float32 編碼，遇時間缺口會另開記錄。回傳另含 `records`、`samples`、`channels`、`sampleRate`、`firstFrameAt`、`lastFrameAt`。以下範例匯出台灣時間一分鐘。
 

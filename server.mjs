@@ -27,6 +27,8 @@ import { ANALYSIS_TOOLS } from './analysis.mjs';
 import { EVENT_TOOLS, callEventTool, saveEvents } from './events.mjs';
 import { ALERT_TOOLS, createAlerts } from './alerts.mjs';
 import { loadConfig, validateArgs } from './config.mjs';
+import { fetchStationTable, findStation, buildStationXml, stationXmlPath, writeStationXml, STATION_TABLE_URL, DEFAULT_CHANNELS } from "./stationxml.mjs";
+import { stationFromDeviceId } from "./mseed.mjs";
 
 const VERSION = (() => {
   try { return JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8")).version || "0.0.0"; }
@@ -79,7 +81,7 @@ function parseArgs(argv) {
 const CLI = parseArgs(process.argv.slice(2));
 // --help / --version must not touch stdout JSON-RPC stream: print to stderr and exit before connecting.
 if (CLI.help || CLI.h) {
-  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --analysis-workers <n>   Parallel analysis readers, 1-8 (env ES_NET_ANALYSIS_WORKERS, default 2)\n  --analysis-timeout-ms <n> One analysis call fails after this many ms instead of hanging (env ES_NET_ANALYSIS_TIMEOUT_MS, default 60000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
+  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --analysis-workers <n>   Parallel analysis readers, 1-8 (env ES_NET_ANALYSIS_WORKERS, default 2)\n  --analysis-timeout-ms <n> One analysis call fails after this many ms instead of hanging (env ES_NET_ANALYSIS_TIMEOUT_MS, default 60000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, export_stationxml, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
 process.stderr.write(`Analysis: ${ANALYSIS_TOOLS.map(t => t.name).join(', ')}\n`);
 process.stderr.write(`Events: ${EVENT_TOOLS.map(t => t.name).join(', ')}\n`);
 process.stderr.write(`Alerts: ${ALERT_TOOLS.map(t => t.name).join(', ')}\n`);
@@ -695,6 +697,31 @@ const TOOLS = [
     },
   },
   {
+    name: "export_stationxml",
+    description: "Write FDSN StationXML 1.1 for this device's SeedLink channels (ES.<station>.00.SNZ/SNN/SNE, 50 Hz). Latitude and longitude come from the public ExpTech station table matched by the device chip ID, unless latitude/longitude are passed. Returns the file path and the coordinates used.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Output file, default <temp>/es-net-stationxml-<station>-<ms>.xml" },
+        station: { type: "string", description: "Override the station code (default: last five digits of the device ID)" },
+        network: { type: "string", description: "SEED network code, default ES" },
+        location: { type: "string", description: "SEED location code, default 00" },
+        channels: { type: "array", items: { type: "string" }, description: "Channel codes, default SNZ/SNN/SNE" },
+        sampleRate: { type: "number", description: "Sample rate in Hz, default 50" },
+        latitude: { type: "number", description: "Override the station table latitude (degrees)" },
+        longitude: { type: "number", description: "Override the station table longitude (degrees)" },
+        elevation: { type: "number", description: "Elevation in metres, default 0 (the station table has none)" },
+        depth: { type: "number", description: "Channel depth below surface in metres, default 0" },
+        sensitivity: { type: "number", description: "Counts per m/s^2, default 100000 (1 count = 0.001 gal)" },
+        seedlinkHost: { type: "string", description: "SeedLink host recorded in a comment, default the device host" },
+        seedlinkPort: { type: "integer", minimum: 1, maximum: 65535, description: "SeedLink port, default 18000" },
+        site: { type: "string", description: "Station site name" },
+        waitMs: { type: "number", description: "Wait up to this long for an info frame (needed for the device ID), default 3000" },
+        refresh: { type: "boolean", description: "Bypass the 10 minute station table cache" },
+      },
+    },
+  },
+  {
     name: "get_identity",
     description: "Latest network/device identifiers recorded by the opt-in identity log (SSID, BSSID, IP, gateway, netmask, DNS, auth/PHY, TX power, disconnect reason, hostname, chipId, model, firmware). Requires the server to be started with --db-identity (or ES_NET_DB_IDENTITY=1); otherwise it explains how to enable it. Values still honour redaction unless --no-redact.",
     inputSchema: { type: "object", properties: {} },
@@ -902,6 +929,50 @@ async function callTool(name, args) {
       if (!store.enabled) return storeDisabled();
       const s = store.stats();
       return { ...s, path: dbDisplayPath(), identity: !!DB_IDENTITY };
+    }
+    case "export_stationxml": {
+      if (!state.info) await waitFor(() => !!state.info, Math.min(Math.max(Number(args.waitMs ?? 3000) || 0, 0), 10000));
+      const deviceId = state.info?.chipId ?? null;
+      const station = args.station || stationFromDeviceId(deviceId) || "ESNET";
+      let row = null, tableError = null;
+      try { row = findStation(await fetchStationTable({ force: !!args.refresh }), deviceId ?? station); }
+      catch (e) { tableError = e.message; }
+      const latitude = Number.isFinite(args.latitude) ? args.latitude : row?.lat;
+      const longitude = Number.isFinite(args.longitude) ? args.longitude : row?.lon;
+      if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+        return {
+          error: "no coordinates for this device", station,
+          tableError: tableError ?? "device id not in the station table",
+          hint: "pass latitude and longitude explicitly",
+        };
+      }
+      const network = args.network || "ES";
+      const location = args.location || "00";
+      const channels = Array.isArray(args.channels) && args.channels.length ? args.channels : DEFAULT_CHANNELS;
+      let host = args.seedlinkHost || null;
+      if (!host) { try { host = new URL(state.activeUrl || DEVICE_URLS[0]).hostname; } catch { host = null; } }
+      const port = Number.isFinite(args.seedlinkPort) ? args.seedlinkPort : 18000;
+      const xml = buildStationXml({
+        deviceId, station, network, location, channels,
+        sampleRate: Number.isFinite(args.sampleRate) && args.sampleRate > 0 ? args.sampleRate : 50,
+        latitude, longitude,
+        elevation: Number.isFinite(args.elevation) ? args.elevation : 0,
+        depth: Number.isFinite(args.depth) ? args.depth : 0,
+        siteName: args.site || null,
+        seedlinkHost: host, seedlinkPort: port,
+        tableRow: row,
+        sensitivity: Number.isFinite(args.sensitivity) && args.sensitivity > 0 ? args.sensitivity : 100000,
+      });
+      const outPath = stationXmlPath(station, args.path || null);
+      writeStationXml(xml, outPath);
+      return {
+        path: outPath, station, network, location,
+        channels: channels.map((c) => `${network}.${station}.${location}.${c}`),
+        latitude, longitude,
+        seedlink: host ? `tcp://${REDACT_ENABLED ? maskIp(host) : host}:${port}` : null,
+        source: row ? STATION_TABLE_URL : "explicit",
+        bytes: Buffer.byteLength(xml),
+      };
     }
     case "get_identity": {
       if (!store.enabled) return storeDisabled();
