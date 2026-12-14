@@ -55,7 +55,7 @@ ES_NET_REDACT=0 node server.mjs       # 脫敏關
 
 ## 環境變數（完整清單）
 
-所有設定都能用環境變數給，**CLI 旗標優先於環境變數，環境變數優先於 `--config` 檔**。共 11 個：
+所有設定都能用環境變數給，**CLI 旗標優先於環境變數，環境變數優先於 `--config` 檔**。共 13 個：
 
 | 環境變數 | 對應旗標 | 預設 | 說明 |
 |---|---|---|---|
@@ -70,6 +70,8 @@ ES_NET_REDACT=0 node server.mjs       # 脫敏關
 | `ES_NET_CONFIG` | `--config <FILE>` | — | JSON 設定檔；優先序為 CLI > 環境變數 > 設定檔 |
 | `ES_NET_HISTORY_CAP` | `--history-cap <n>` | `2000` | 記憶體內保留的幀數，供即時工具與波形視窗使用 |
 | `ES_NET_STALL_MS` | `--stall-ms <n>` | `20000` | 已連線但這麼久沒有新資料就重新連線（最小 `1000`） |
+| `ES_NET_ANALYSIS_WORKERS` | `--analysis-workers <n>` | `2` | 可同時執行的分析讀取槽數（1–8）；每個槽有獨立的唯讀 SQLite 連線 |
+| `ES_NET_ANALYSIS_TIMEOUT_MS` | `--analysis-timeout-ms <n>` | `60000` | 單次分析超過這個毫秒數就回報錯誤並回收執行緒，而不是讓呼叫端無限等待 |
 
 ### 連線 URL 的優先順序
 
@@ -236,7 +238,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 
 ### 歷史分析範例
 
-以上 16 個工具均可用 `{}` 呼叫（`get_event_comparison` 另需 `compareFrom`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒依序處理分析請求，單份報告使用同一份 SQLite 快照；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+以上 16 個工具均可用 `{}` 呼叫（`get_event_comparison` 另需 `compareFrom`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
 
@@ -287,7 +289,13 @@ CSV 欄位固定為 `tsIso, receivedAtIso, frameId, count, intensity, a, pga, rm
 
 `get_event_detail` 與 `get_event_comparison` 一次最多分析 10 分鐘波形，期間以 `from` 起算，`truncatedByCap` 標示實際分析的長度是否小於請求值。兩者共用固定頻段 `0.1–1`、`1–5`、`5–10`、`10–25` Hz，讓不同視窗的能量占比可直接相比；主頻位於邊界時，Hann 窗的洩漏會把峰值分到相鄰兩段。取樣率由樣本數除以時間跨度推得，掉幀嚴重時頻率軸會偏移。
 
-觸發幀中間的安靜時間不超過 `mergeGapMs`（預設 2,000）時可合併。`minFrames` 預設 1。事件結束時間估為最後觸發幀的接收時間加 `frameMs`，不超出查詢範圍。`count` 是符合條件的總數，`events` 只列最強的 `limit` 筆（預設 20，最多 500）。事件按查詢即時計算，不另存或主動通知。**單站振動可能來自碰撞或施工，無法單憑觸發結果確認地震。**
+觸發幀中間的安靜時間不超過 `mergeGapMs`（預設 2,000）時可合併。`minFrames` 預設 1。事件結束時間估為最後觸發幀的接收時間加 `frameMs`，不超出查詢範圍。`count` 是符合條件的總數，`events` 只列最強的 `limit` 筆（預設 20，最多 500）。`detect_events` 每次查詢即時計算，不會自己保存或通知；要留下可指名的紀錄用 `save_events`，要即時通知則見下一節的警報工具。**單站振動可能來自碰撞或施工，無法單憑觸發結果確認地震。**
+
+**分析成本與併發**
+
+分析類工具的成本幾乎都隨「掃過的幀數」成長，24 小時的預設窗在每秒 2 幀的資料量下就是十多萬幀。以 186,718 幀、91 MB 的實際資料庫量測：`get_history_stats` 24 小時約 4.4 秒（其中約 1.9 秒是百分位數排序）、`check_data_quality` 約 1.9 秒、`get_daily_report` 約 3.3 秒、`get_spectrum` 約 0.1 秒。查詢前先縮小 `from`／`to` 是最有效的做法。
+
+分析請求由獨立的唯讀執行緒處理，預設 2 個槽可同時執行（`--analysis-workers`）。1.8.0 只有一個槽且嚴格排隊，一個慢查詢會讓後面的分析工具全部等待：實測 24 小時 `get_history_stats` 進行中時，`get_spectrum` 從 0.1 秒被拖到 7 秒；改成多槽後同一情境回到 0.18 秒。單次分析超過 `--analysis-timeout-ms`（預設 60000）會回報逾時並回收該槽，不會讓呼叫端無限等待。
 
 **容量與可用性**
 

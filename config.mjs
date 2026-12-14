@@ -11,6 +11,8 @@ const CONFIG_RULES = {
   redact: { type: "boolean" },
   "history-cap": { type: "integer", minimum: 1, maximum: 1000000 },
   "stall-ms": { type: "integer", minimum: 1000, maximum: 2147483647 },
+  "analysis-workers": { type: "integer", minimum: 1, maximum: 8 },
+  "analysis-timeout-ms": { type: "integer", minimum: 1000, maximum: 600000 },
 };
 
 function typeName(v) {

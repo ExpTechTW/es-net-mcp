@@ -244,8 +244,11 @@ export const exportRows = (db, { format = "csv", fromMs, toMs, timeField, outPat
 
 // openStore: returns a store handle. Never throws: on any failure it returns
 // { enabled:false, reason } so the MCP server keeps working without persistence.
-export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log = null } = {}) {
+export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log = null,
+  analysisWorkers = 2, analysisTimeoutMs = 60000 } = {}) {
   const say = (m) => log && log(m);
+  const workers = Math.min(Math.max(Number(analysisWorkers) || 2, 1), 8);
+  const timeoutMs = Math.min(Math.max(Number(analysisTimeoutMs) || 60000, 1000), 600000);
   if (!DatabaseSync) {
     return { enabled: false, reason: `node:sqlite unavailable (${SQLITE_ERROR || "unknown"}); need Node >=22.5 (>=23.4 flag-free)` };
   }
@@ -554,45 +557,49 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       } catch (e) { say(`[db] identity insert failed: ${e && e.message || e}`); }
     };
 
-    // Analysis runs on a reused worker thread (one read-only SQLite reader, jobs
-    // serialized) so a long scan never blocks live frame ingestion.
-    let pendingAnalysis = Promise.resolve();
-    let worker = null, workerIdle = null, nextJobId = 1;
-    const inflight = new Map();
-    const stopWorker = (reason) => {
-      if (workerIdle) { clearTimeout(workerIdle); workerIdle = null; }
-      const w = worker;
-      worker = null;
+    // Analysis runs on reused worker threads, each with its own read-only reader.
+    // One slot per concurrent call: a slow scan over days of history used to block
+    // every other analysis tool behind it, which a client sees as a frozen server.
+    const slots = Array.from({ length: workers }, () => ({
+      worker: null, idle: null, job: null, chain: Promise.resolve(), depth: 0,
+    }));
+    let nextJobId = 1;
+    const stopSlot = (slot, reason) => {
+      if (slot.idle) { clearTimeout(slot.idle); slot.idle = null; }
+      const w = slot.worker;
+      slot.worker = null;
+      const job = slot.job;
+      slot.job = null;
+      if (job) { clearTimeout(job.timer); job.reject(new Error(`analysis worker stopped (${reason})`)); }
       if (!w) return;
-      for (const job of inflight.values()) job.reject(new Error(`analysis worker stopped (${reason})`));
-      inflight.clear();
       try { w.terminate(); } catch { /* ignore */ }
       say(`[db] analysis worker stopped (${reason})`);
     };
-    const ensureWorker = () => {
-      if (worker) return worker;
+    const ensureWorker = (slot) => {
+      if (slot.worker) return slot.worker;
       const w = new Worker(new URL('./analysis-worker.mjs', import.meta.url), { workerData: { file } });
       const fail = (err) => {
-        if (worker !== w) return;
-        const jobs = [...inflight.values()];
-        inflight.clear();
-        worker = null;
-        for (const job of jobs) job.reject(err);
+        if (slot.worker !== w) return;
+        slot.worker = null;
+        const job = slot.job;
+        slot.job = null;
+        if (job) { clearTimeout(job.timer); job.reject(err); }
       };
       w.on('message', ({ id, ok, result, error }) => {
-        const job = inflight.get(id);
-        if (!job) return;
-        inflight.delete(id);
+        const job = slot.job;
+        if (!job || job.id !== id) return;
+        clearTimeout(job.timer);
+        slot.job = null;
         if (ok) job.resolve(result); else job.reject(new Error(error));
-        if (!inflight.size && worker === w) {
+        if (slot.worker === w) {
           w.unref();
-          workerIdle = setTimeout(() => stopWorker('idle'), 60000);
-          workerIdle.unref();
+          slot.idle = setTimeout(() => stopSlot(slot, 'idle'), 60000);
+          slot.idle.unref?.();
         }
       });
       w.on('error', (e) => fail(e));
       w.on('exit', (code) => fail(new Error(`analysis worker exited (${code})`)));
-      worker = w;
+      slot.worker = w;
       say('[db] analysis worker started');
       return w;
     };
@@ -610,21 +617,37 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       flush();
       if (file === ':memory:' && name === 'export_history') return exportRows(db, options);
       if (file === ':memory:') return analyze(db, name, options);
-      const task = pendingAnalysis.then(() => new Promise((resolve, reject) => {
+      // Least busy slot: a slow scan only delays the calls queued behind it.
+      let slot = slots[0];
+      for (const candidate of slots) if (candidate.depth < slot.depth) slot = candidate;
+      slot.depth++;
+      const task = slot.chain.then(() => new Promise((resolve, reject) => {
         if (closed) return reject(new Error('database closed'));
-        clearTimeout(workerIdle);
+        if (slot.idle) { clearTimeout(slot.idle); slot.idle = null; }
         const id = nextJobId++;
-        inflight.set(id, { resolve, reject });
-        try { const w = ensureWorker(); w.ref(); w.postMessage({ id, name, options }); }
-        catch (e) { inflight.delete(id); reject(e); }
+        const timer = setTimeout(() => {
+          const job = slot.job;
+          if (!job || job.id !== id) return;
+          slot.job = null;
+          job.reject(new Error(`analysis timed out after ${timeoutMs} ms (${name})`));
+          // The worker cannot report anything useful any more, so recycle it and
+          // let the next call start from a clean reader instead of a stuck one.
+          stopSlot(slot, 'timeout');
+        }, timeoutMs);
+        timer.unref?.();
+        slot.job = { id, resolve, reject, timer };
+        try { const w = ensureWorker(slot); w.ref(); w.postMessage({ id, name, options }); }
+        catch (e) { slot.job = null; clearTimeout(timer); reject(e); }
       }));
-      pendingAnalysis = task.catch(() => {});
+      const settle = () => { slot.depth--; };
+      task.then(settle, settle);
+      slot.chain = task.catch(() => {});
       return task;
     };
 
     const close = () => {
       if (closed) return;
-      stopWorker('close');
+      for (const slot of slots) stopSlot(slot, 'close');
       try { flush(); } catch { /* ignore */ }
       closed = true;
       try { clearInterval(timer); } catch { /* ignore */ }

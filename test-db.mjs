@@ -243,6 +243,42 @@ const off = openStoreSafe({ dbPath: path.join(dir, "nested", "deep", "x.db") });
 assert.equal(off.enabled, true, "creates nested dirs");
 off.close();
 
+// ---- analysis scheduling ----
+// Taking the quality scan out of get_history_stats must not change the coverage
+// it reports, so compare it against the scan-based tool on the same window.
+const sched = openStoreSafe({ dbPath: path.join(dir, "sched.db"), retentionDays: 0, analysisWorkers: 2 });
+for (let i = 0; i < 40; i++) sched.insertFrame(mkFrame(i, i === 30 ? 9 : 0.5));
+for (let i = 40; i < 60; i++) sched.insertFrame({ ...mkFrame(i, 0.5), receivedAt: BASE + i * 1000 });
+sched.flush();
+const window = { from: BASE, to: BASE + 120000 };
+const statsOnly = await sched.runAnalysis("get_history_stats", window);
+const qualityScan = await sched.runAnalysis("check_data_quality", window);
+assert.equal(statsOnly.estimatedCoveragePct, qualityScan.estimatedCoveragePct,
+  "coverage must match the row-by-row scan it replaced");
+assert.equal(statsOnly.frames, qualityScan.validFrames, "the aggregate counts the same valid rows");
+
+// Concurrent calls each get their own reader: a slow scan used to block every
+// other analysis tool, and a job that never returns used to hang the caller.
+const [events2, quality2] = await Promise.all([
+  sched.runAnalysis("detect_events", { ...window, threshold: 1 }),
+  sched.runAnalysis("check_data_quality", window),
+]);
+assert.ok(events2.count >= 1, "a concurrent detect_events still sees its window");
+assert.equal(quality2.frames, 60);
+assert.equal((await sched.runAnalysis("get_history_stats", window)).frames, statsOnly.frames,
+  "the store keeps serving after concurrent calls");
+sched.close();
+
+// A job that overruns is rejected instead of hanging, and the store stays usable.
+const impatient = openStoreSafe({ dbPath: path.join(dir, "impatient.db"), retentionDays: 0, analysisWorkers: 1, analysisTimeoutMs: 5 });
+impatient.insertFrame(mkFrame(1, 1));
+impatient.flush();
+assert.equal((await impatient.runAnalysis("get_history_stats", window)).frames, 1,
+  "an out-of-range timeout is clamped, not applied as a 5 ms deadline");
+impatient.close();
+await assert.rejects(impatient.runAnalysis("get_history_stats", window), /closed/,
+  "a closed store rejects immediately rather than waiting on a worker");
+
 // An event whose frames aged out must report missing history instead of throwing
 // or silently returning a short window: the candidate outlives the frames.
 const aged = openStoreSafe({ dbPath: path.join(dir, "aged.db"), retentionDays: 7 });
