@@ -215,7 +215,8 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_connection_status` | SSE 連線狀態、錯誤、幀計數（URL/bootId 預設遮罩） |
 | `get_dashboard` | **官網儀表板全部指標一次帶走**：頂部狀態、六個指標磚、波形 RMS/峰值、震度歷史（環不足時自動從 SQLite 補回，`historyCoverage` 標示來源與覆蓋率）、網路（auth/PHY/TX power/斷線原因）、系統（heap 細項/任務）、感測器與時間（傾斜/時鐘漂移/延遲）、電源與串流計數 |
 | `query_history` | 查本地 SQLite 歷史（重啟不消失）：時間區間內的每幀 intensity/PGA/RMS/峰值，可選帶原始 x/y/z 波形 |
-| `export_history` | 把歷史匯出成 CSV 或 JSONL 檔（回傳 `path`/`rows`/`bytes`）；未指定 `path` 時寫到系統暫存目錄的 `es-net-history-<毫秒時間戳>.<csv\|jsonl>` |
+| `export_history` | 把歷史匯出成 CSV、JSONL 或 **miniSEED** 檔（回傳 `path`/`rows`/`bytes`）；未指定 `path` 時寫到系統暫存目錄的 `es-net-history-<毫秒時間戳>.<csv\|jsonl\|mseed>` |
+| `export_mseed` | 專用匯出：把歷史寫成三軸 **miniSEED v2.4** 檔（`ES.ESNET..HHZ/HHN/HHE`、預設 50 Hz、4096-byte record、float32），回傳 `records`/`samples`/`channels`；適合直接丟進 ObsPy／SeisComP |
 | `get_db_stats` | 資料庫狀態：引擎、檔案路徑與大小、幀數、首/末幀時間、狀態列數、保留天數 |
 | `get_identity` | 讀 opt-in 的身分紀錄（SSID/BSSID/IP/gateway/DNS/hostname/chipId…）；未開啟時回報如何啟用 |
 | `get_history_stats` | 有效幀數、樣本數、PGA 最小／平均／最大值、P50／P95／P99、峰值時間、震度分布、達 `threshold` 的幀數與估計覆蓋率 |
@@ -259,9 +260,15 @@ oled_sleep=1&buzz1=2&buzz2=4
 
 **匯出檔案**
 
-`export_history` 沒給 `path` 時寫到系統暫存目錄，檔名是 `es-net-history-<毫秒時間戳>.<csv|jsonl>`（Windows 上即 `%TEMP%`，例如 `C:\Users\<user>\AppData\Local\Temp\es-net-history-1797200344182.csv`）。檔名取 `Date.now()`、開檔用獨佔模式，所以每次匯出都是新檔、不會覆蓋既有檔案；這些檔案也**不會自動清除**，重複用預設路徑匯出會一直累積，需要保留或清理請自行處理，或直接傳 `path` 指定位置。
+`export_history` 沒給 `path` 時寫到系統暫存目錄，檔名是 `es-net-history-<毫秒時間戳>.<csv|jsonl|mseed>`（Windows 上即 `%TEMP%`，例如 `C:\Users\<user>\AppData\Local\Temp\es-net-history-1797200344182.csv`）。檔名取 `Date.now()`、開檔用獨佔模式，所以每次匯出都是新檔、不會覆蓋既有檔案；這些檔案也**不會自動清除**，重複用預設路徑匯出會一直累積，需要保留或清理請自行處理，或直接傳 `path` 指定位置。
 
 CSV 欄位固定為 `tsIso, receivedAtIso, frameId, count, intensity, a, pga, rms_x, rms_y, rms_z, pk_x, pk_y, pk_z, sensorOnline, sensorError`；選 `format: "jsonl"` 再加 `includeWaveform: true` 才會帶入原始波形。輸出以分頁流式寫入，多日匯出不會把整份檔案放進記憶體。
+
+**miniSEED**：`export_history` 傳 `format: "mseed"` 會匯出標準三軸波形檔，可用 ObsPy／libmseed 讀取。預設取樣率 50 Hz（傳 `sampleRate` 可覆寫），頻道固定為 `ES.ESNET..HHZ`（垂直）、`ES.ESNET..HHN`（南北）、`ES.ESNET..HHE`（東西）。使用 4096-byte record、IEEE float32 編碼（encoding 4），保留裝置回報的物理量；遇時間缺口會另開 record。回傳另含 `records`、`samples`、`channels`、`sampleRate`、`firstFrameAt`、`lastFrameAt`。範例一次匯出台灣時間 1 分鐘：
+
+```json
+{"format":"mseed","from":"2026-12-14T08:00:00+08:00","to":"2026-12-14T08:01:00+08:00"}
+```
 
 **事件判讀**
 
@@ -345,6 +352,7 @@ npx（已發佈）或在地 `--prefix`，見 [`mcp-config.json`](./mcp-config.js
 - [`decode.mjs`](./decode.mjs) — info/status/data 二進位封包解碼器（含 CRC、Exp-Golomb、`redact()`；info v1–v4、status v1–v6）
 - [`dashboard.mjs`](./dashboard.mjs) — 官網儀表板指標：RSSI 等級、傾斜角、auth/PHY/斷線原因標籤、RMS/峰值、震度歷史、串流統計
 - [`db.mjs`](./db.mjs) — 本地 SQLite 歷史（`node:sqlite`）：建表/批次寫入/查詢/匯出/保留期清理，模組缺失時自動降級為停用
+- [`mseed.mjs`](./mseed.mjs) — miniSEED v2.4 編碼器（4096-byte records、float32，三軸波形寫檔，零 npm 依賴）
 - [`analysis.mjs`](./analysis.mjs) 與 [`analysis-worker.mjs`](./analysis-worker.mjs) — 歷史分析工具定義、查詢、振動偵測與背景執行
 - [`config.mjs`](./config.mjs) — `--config` JSON 設定檔載入與 MCP 工具參數的 JSON-Schema 子集驗證
 - [`fixtures.mjs`](./fixtures.mjs) — 測試用 DATA 幀編碼器（對應 `decode.mjs` 的 Exp-Golomb 規則），可合成裝置串流

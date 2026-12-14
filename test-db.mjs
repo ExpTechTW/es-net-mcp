@@ -131,6 +131,30 @@ assert.ok(text.startsWith("tsIso,receivedAtIso,frameId,count,intensity"));
 const jsonl = store.export({ format: "jsonl", outPath: path.join(dir, "out.jsonl") });
 assert.equal(JSON.parse(fs.readFileSync(jsonl.path, "utf8").trim().split("\n")[1]).frameId, 2);
 
+// miniSEED: 4096-byte records, three channels, float32 payload, 50 Hz.
+const mseed = store.export({ format: "mseed", outPath: path.join(dir, "out.mseed"), sampleRate: 50 });
+assert.equal(mseed.format, "mseed");
+assert.equal(mseed.rows, 3, "one row per stored frame");
+assert.deepEqual(mseed.channels, ["ES.ESNET..HHZ", "ES.ESNET..HHN", "ES.ESNET..HHE"]);
+const bin = fs.readFileSync(mseed.path);
+assert.equal(bin.length % 4096, 0, "records must be a whole number of 4096-byte blocks");
+assert.equal(bin.length, mseed.bytes);
+assert.equal(bin.subarray(0, 6).toString("ascii"), "000001", "sequence number");
+assert.equal(bin[6], 0x44, "data record indicator");
+assert.equal(bin.subarray(8, 15).toString("ascii").trim(), "ESNET");
+assert.equal(bin.subarray(15, 18).toString("ascii"), "HHZ");
+assert.equal(bin.subarray(18, 20).toString("ascii").trim(), "ES");
+assert.equal(bin.readUInt16BE(30), 3, "first record holds 3 samples");
+assert.equal(bin.readInt16BE(32), 50, "sample rate factor");
+assert.equal(bin.readUInt16BE(44), 64, "data offset");
+assert.equal(bin.readUInt16BE(46), 48, "blockette offset");
+assert.equal(bin.readUInt16BE(48), 1000, "blockette 1000");
+assert.equal(bin[52], 4, "float32 encoding");
+assert.equal(bin[53], 1, "big-endian words");
+assert.equal(bin[54], 12, "2^12 = 4096");
+assert.equal(bin.readFloatBE(64), 1.0, "first Z sample");
+assert.ok(Math.abs(bin.readFloatBE(68) - 1.01) < 1e-5, "second Z sample");
+
 store.close();
 store.close(); // idempotent
 

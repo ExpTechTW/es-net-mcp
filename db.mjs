@@ -8,6 +8,7 @@ import fs from "node:fs";
 import { Worker } from 'node:worker_threads';
 import { analyze, analysisOptions } from './analysis.mjs';
 import { intensityBucket } from './decode.mjs';
+import { createMseedWriter } from './mseed.mjs';
 
 let DatabaseSync = null;
 let sqliteError = null;
@@ -160,10 +161,37 @@ function* eachFrame(db, { from, to, column, includeWaveform, pageSize = 2048 }) 
 
 const CSV_COLUMNS = ["tsIso", "receivedAtIso", "frameId", "count", "intensity", "a", "pga", "rms_x", "rms_y", "rms_z", "pk_x", "pk_y", "pk_z", "sensorOnline", "sensorError"];
 // Streamed page by page: a multi-day export never builds the whole file in memory.
-export const exportRows = (db, { format = "csv", fromMs, toMs, timeField, outPath = null, includeWaveform = false, limit = 0 } = {}) => {
+export const exportRows = (db, { format = "csv", fromMs, toMs, timeField, outPath = null, includeWaveform = false, limit = 0, sampleRate = 50 } = {}) => {
   const range = timeRange(fromMs, toMs, timeField);
-  const fmt = String(format).toLowerCase() === "jsonl" ? "jsonl" : "csv";
+  const requested = String(format).toLowerCase();
+  const fmt = requested === "jsonl" ? "jsonl" : requested === "mseed" ? "mseed" : "csv";
   const target = outPath || path.join(os.tmpdir(), `es-net-history-${Date.now()}.${fmt}`);
+
+  // miniSEED needs the waveform and a fixed sampling rate, so it has its own
+  // pass over the frames instead of the streaming text writer below.
+  if (fmt === "mseed") {
+    const writer = createMseedWriter({ outPath: target, rate: sampleRate });
+    let counted = 0, first = null, last = null;
+    let summary;
+    try {
+      for (const r of eachFrame(db, { ...range, includeWaveform: true })) {
+        writer.pushFrame(r.ts, r);
+        counted++;
+        if (first == null) first = r.tsIso;
+        last = r.tsIso;
+        if (limit && counted >= limit) break;
+      }
+    } finally {
+      summary = writer.close();
+    }
+    return {
+      path: target, format: fmt, rows: counted, bytes: summary.bytes,
+      records: summary.records, samples: summary.samples,
+      channels: summary.traces.map((t) => `${t.network}.${t.station}..${t.channel}`),
+      sampleRate, firstFrameAt: first, lastFrameAt: last,
+    };
+  }
+
   const fd = fs.openSync(target, "wx");
   let rows = 0, bytes = 0;
   let chunk = '';

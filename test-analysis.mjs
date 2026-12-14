@@ -51,7 +51,7 @@ async function exerciseServer(file) {
       server.stdin.write(requests.map((r, id) => JSON.stringify({ jsonrpc: '2.0', id, ...r })).join('\n') + '\n');
     });
     const tools = replies.get(0).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 30);
+    assert.equal(new Set(tools).size, 31);
     for (const [i, name] of names.entries()) {
       assert.ok(tools.includes(name));
       const result = replies.get(i + 1);

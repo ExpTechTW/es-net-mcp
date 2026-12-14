@@ -76,7 +76,7 @@ function parseArgs(argv) {
 const CLI = parseArgs(process.argv.slice(2));
 // --help / --version must not touch stdout JSON-RPC stream: print to stderr and exit before connecting.
 if (CLI.help || CLI.h) {
-  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
+  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
   process.stderr.write(`Analysis: ${ANALYSIS_TOOLS.map(t => t.name).join(', ')}\n`);
   process.stderr.write('--config <file>  JSON settings (CLI > environment > file)\n');
   process.exit(0);
@@ -526,16 +526,17 @@ const TOOLS = [
   },
   {
     name: "export_history",
-    description: "Export stored history to a file: CSV (summary columns) or JSONL (full frame objects, optional waveform). Writes to the given path or a temp file and returns {path, rows, bytes}.",
+    description: "Export stored history to a file: CSV (summary columns), JSONL (full frame objects, optional waveform) or miniSEED (three-axis waveform, readable by ObsPy/libmseed). Writes to the given path or a temp file and returns {path, rows, bytes}; miniSEED also reports records, samples and channel codes.",
     inputSchema: {
       type: "object",
       properties: {
-        format: { type: "string", enum: ["csv", "jsonl"], description: "Output format, default csv" },
+        format: { type: "string", enum: ["csv", "jsonl", "mseed"], description: "Output format, default csv" },
         from: { type: ['string','integer'], description: 'Start time: ISO or epoch ms' },
         to: { type: ['string','integer'], description: 'End time: ISO or epoch ms' },
         timeField: { type: 'string', enum: ['received','device'], default: 'received' },
         path: { type: "string", description: "Output file path, default <temp>/es-net-history-<ms>.<fmt>" },
         includeWaveform: { type: "boolean", description: "JSONL only: include x/y/z arrays, default false" },
+        sampleRate: { type: "number", description: "miniSEED only: sampling rate in Hz, default 50 (the device frame rate)" },
       },
     },
   },
@@ -543,6 +544,20 @@ const TOOLS = [
     name: "get_db_stats",
     description: "Local history database status: engine, file path and size, stored frame count, first/last frame time, status rows, retention days and pending writes. If persistence is unavailable it reports the reason.",
     inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "export_mseed",
+    description: "Export stored history as a three-axis miniSEED v2.4 file that ObsPy, libmseed and SeisComP can read: 4096-byte records, IEEE float32 payload, channels ES.ESNET..HHZ/HHN/HHE, default 50 Hz. Time gaps close the current record and open a new one, so absolute sample timing stays correct. Returns {path, rows, bytes, records, samples, channels}.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        from: { type: ['string','integer'], description: 'Start time: ISO or epoch ms' },
+        to: { type: ['string','integer'], description: 'End time: ISO or epoch ms' },
+        timeField: { type: 'string', enum: ['received','device'], default: 'received' },
+        path: { type: "string", description: "Output file path, default <temp>/es-net-history-<ms>.mseed" },
+        sampleRate: { type: "number", description: "Sampling rate in Hz, default 50 (the device frame rate)" },
+      },
+    },
   },
   {
     name: "get_identity",
@@ -730,10 +745,12 @@ async function callTool(name, args) {
     }
     case "export_history": {
       if (!store.enabled) return storeDisabled();
-      const format = String(args.format || "csv").toLowerCase() === "jsonl" ? "jsonl" : "csv";
+      const asked = String(args.format || "csv").toLowerCase();
+      const format = asked === "jsonl" ? "jsonl" : asked === "mseed" ? "mseed" : "csv";
       const r = await store.runAnalysis('export_history', {
         format, fromMs: args.from, toMs: args.to, timeField: args.timeField,
         outPath: args.path || null, includeWaveform: !!args.includeWaveform,
+        sampleRate: Number(args.sampleRate) > 0 ? Number(args.sampleRate) : 50,
       });
       return { ...r, database: dbDisplayPath() };
     }
@@ -741,6 +758,14 @@ async function callTool(name, args) {
       if (!store.enabled) return storeDisabled();
       const s = store.stats();
       return { ...s, path: dbDisplayPath(), identity: !!DB_IDENTITY };
+    }
+    case "export_mseed": {
+      if (!store.enabled) return storeDisabled();
+      const r = await store.runAnalysis('export_history', {
+        format: 'mseed', fromMs: args.from, toMs: args.to, timeField: args.timeField,
+        outPath: args.path || null, sampleRate: Number(args.sampleRate) > 0 ? Number(args.sampleRate) : 50,
+      });
+      return { ...r, database: dbDisplayPath() };
     }
     case "get_identity": {
       if (!store.enabled) return storeDisabled();
