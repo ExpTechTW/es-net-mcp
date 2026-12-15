@@ -64,6 +64,16 @@ function matches(list, value) {
   return list.some((entry) => entry === "*" || entry.toUpperCase() === String(value).toUpperCase());
 }
 
+// FDSN spells the empty location code "--", and clients also send it when they
+// left the field blank (QuakeNeko does). This service has exactly one location
+// ("00"), so an empty/"--" request means "no location preference" rather than a
+// miss; treat it as a wildcard instead of answering 404.
+function locationFilter(value) {
+  if (value == null) return null;
+  const parts = String(value).split(",").map((entry) => entry.trim()).filter((entry) => entry !== "" && entry !== "--");
+  return parts.length ? parts : null;
+}
+
 // A single station either falls inside the requested box or it does not.
 function withinBounds(params, latitude, longitude) {
   const limit = (name) => {
@@ -219,11 +229,11 @@ export function createFdsnService({
     const meta = await stationMeta();
     const nets = splitList(pick(url.searchParams, "net", "network"));
     const stas = splitList(pick(url.searchParams, "sta", "station"));
-    const locs = splitList(pick(url.searchParams, "loc", "location"));
+    const locs = locationFilter(pick(url.searchParams, "loc", "location"));
     const chas = splitList(pick(url.searchParams, "cha", "channel"));
     if (!matches(nets, network) || !matches(stas, meta.station) || !matches(locs, meta.location)
       || (chas && !chas.some((c) => meta.channels.some((m) => matches([c], m))))) {
-      throw new HttpError(404, "no matched stations");
+      throw new HttpError(404, `no matched stations: requested net=${nets ?? "*"} sta=${stas ?? "*"} loc=${locs ?? "*"} cha=${chas ?? "*"}; served ${network}.${meta.station}.${meta.location}.${meta.channels.join("/")}`);
     }
     if (!withinBounds(url.searchParams, meta.latitude, meta.longitude)) throw new HttpError(404, "no matched stations");
     if (format === "text") {
@@ -237,7 +247,7 @@ export function createFdsnService({
     const meta = await stationMeta();
     const nets = splitList(pick(url.searchParams, "net", "network"));
     const stas = splitList(pick(url.searchParams, "sta", "station"));
-    const locs = splitList(pick(url.searchParams, "loc", "location"));
+    const locs = locationFilter(pick(url.searchParams, "loc", "location"));
     const chas = splitList(pick(url.searchParams, "cha", "channel"));
     const nodata = (pick(url.searchParams, "nodata") ?? "404").toLowerCase();
     if (!["404", "204"].includes(nodata)) throw new HttpError(400, `invalid nodata: ${nodata}`);
@@ -261,7 +271,8 @@ export function createFdsnService({
   // One channel window, as used by the GET form and by every bulk line.
   async function dataselectOne({ net, sta, loc, chas, fromMs, toMs, meta }) {
     if (!matches([net], network) || !matches([sta], meta.station)) return null;
-    if (loc && !matches([loc], meta.location)) return null;
+    const locs = locationFilter(loc);
+    if (locs && !matches(locs, meta.location)) return null;
     const wanted = meta.channels.filter((channel) => matches(chas, channel));
     if (!wanted.length) return null;
     if (toMs <= fromMs) throw new HttpError(400, "endtime must be after starttime");
@@ -337,7 +348,7 @@ export function createFdsnService({
     const merge = pick(url.searchParams, "merge") ?? "quality";
     const nets = splitList(pick(url.searchParams, "net", "network"));
     const stas = splitList(pick(url.searchParams, "sta", "station"));
-    const locs = splitList(pick(url.searchParams, "loc", "location"));
+    const locs = locationFilter(pick(url.searchParams, "loc", "location"));
     const chas = splitList(pick(url.searchParams, "cha", "channel"));
     if (!matches(nets, network) || !matches(stas, meta.station) || !matches(locs, meta.location)) {
       throw new HttpError(404, "no matched stations");

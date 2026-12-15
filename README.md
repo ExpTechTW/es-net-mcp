@@ -324,6 +324,8 @@ CSV 欄位固定為 `tsIso, receivedAtIso, frameId, count, intensity, a, pga, rm
 
 dataselect 同時接受 GET（單一窗）與 POST（bulk，body 為 `text/plain`，每行 `net sta loc cha starttime [endtime]`），回傳串接好的 miniSEED。QuakeNeko 抓波形就是用 POST bulk，所以只支援 GET 的服務在它裡面會抓不到資料。
 
+查詢裡的 `loc=--`（或空白）代表「不指定位置」，不是「位置碼為空」。本服務只有一個位置碼 `00`，因此 `--` 會被當成萬用字元；否則把位置欄位留空的客戶端（QuakeNeko 就是）每次掃描都會拿到 404。
+
 ```python
 from obspy.clients.fdsn import Client
 from obspy import UTCDateTime

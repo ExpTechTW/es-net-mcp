@@ -92,6 +92,14 @@ try {
   }
   assert.deepEqual(channelText.slice(1).map((row) => row.split("|")[3]), ["SNZ", "SNN", "SNE"]);
   assert.equal(channelText.slice(1).map((row) => row.split("|")[9]).join(","), "-90,0,0", "dip per axis");
+
+  // QuakeNeko sends loc=-- when its location field is blank; that must mean "no
+  // location preference", not "the empty location", or every scan returns 404.
+  for (const level of ["station", "channel"]) {
+    const dashed = await get(`/fdsnws/station/1/query?level=${level}&format=text&net=*&sta=*&loc=--&cha=*`);
+    assert.equal(dashed.status, 200, `loc=-- is accepted at ${level} level`);
+  }
+  assert.equal((await get("/fdsnws/availability/1/query?loc=--&format=text")).status, 200, "loc=-- works for availability");
   // Long parameter names and the bounding box behave like the short ones.
   assert.equal((await get("/fdsnws/station/1/query?network=ES&station=686D0")).status, 200);
   assert.equal((await get("/fdsnws/station/1/query?minlatitude=24&maxlatitude=25&minlongitude=121&maxlongitude=122")).status, 200);
@@ -155,8 +163,8 @@ try {
   assert.match(await index.text(), /fdsnws\/dataselect\/1\/query/);
 
   assert.equal(service.stats.dataselect, 11, "GET and bulk POST dataselect requests are counted");
-  assert.equal(service.stats.availability, 6, "version and wadl requests are counted per service");
-  assert.equal(service.stats.station, 11, "station requests include the filtered, text and bounding box queries");
+  assert.equal(service.stats.availability, 7, "version and wadl requests are counted per service");
+  assert.equal(service.stats.station, 13, "station requests include the filtered, text, dashed-location and bounding box queries");
   console.log("OK fdsn tests");
 } finally {
   await service.stop();
