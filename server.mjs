@@ -73,7 +73,8 @@ function parseArgs(argv) {
     if (key === "--no-db-identity") { out["db-identity"] = "false"; continue; }
     if (key === "--url" || key === "--ip" || key === "--host" || key === "--db" || key === "--db-retention-days"
       || key === "--history-cap" || key === "--stall-ms" || key === "--analysis-workers"
-      || key === "--analysis-timeout-ms" || key === "--config" || key === "--fdsn-port" || key === "--fdsn-host") {
+      || key === "--analysis-timeout-ms" || key === "--config" || key === "--fdsn-port" || key === "--fdsn-host"
+      || key === "--fdsn-max-frames") {
       out[key.slice(2)] = val;
       if (eq < 0) i++;
     }
@@ -85,7 +86,7 @@ function parseArgs(argv) {
 const CLI = parseArgs(process.argv.slice(2));
 // --help / --version must not touch stdout JSON-RPC stream: print to stderr and exit before connecting.
 if (CLI.help || CLI.h) {
-  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --analysis-workers <n>   Parallel analysis readers, 1-8 (env ES_NET_ANALYSIS_WORKERS, default 2)\n  --analysis-timeout-ms <n> One analysis call fails after this many ms instead of hanging (env ES_NET_ANALYSIS_TIMEOUT_MS, default 60000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, export_stationxml, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
+  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --analysis-workers <n>   Parallel analysis readers, 1-8 (env ES_NET_ANALYSIS_WORKERS, default 2)\n  --analysis-timeout-ms <n> One analysis call fails after this many ms instead of hanging (env ES_NET_ANALYSIS_TIMEOUT_MS, default 60000)\n  --fdsn-max-frames <n>    FDSN dataselect guard: max frames per channel window (env ES_NET_FDSN_MAX_FRAMES, default 1000000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, export_stationxml, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
 process.stderr.write(`Analysis: ${ANALYSIS_TOOLS.map(t => t.name).join(', ')}\n`);
 process.stderr.write(`Events: ${EVENT_TOOLS.map(t => t.name).join(', ')}\n`);
 process.stderr.write(`Alerts: ${ALERT_TOOLS.map(t => t.name).join(', ')}\n`);
@@ -239,6 +240,10 @@ const FDSN_PORT = (() => {
   return Number.isSafeInteger(n) && n > 0 && n < 65536 ? n : 3030;
 })();
 const FDSN_HOST = String(CLI['fdsn-host'] ?? process.env.ES_NET_FDSN_HOST ?? config['fdsn-host'] ?? "0.0.0.0");
+const FDSN_MAX_FRAMES = (() => {
+  const n = Number(CLI['fdsn-max-frames'] ?? process.env.ES_NET_FDSN_MAX_FRAMES ?? config['fdsn-max-frames']);
+  return Number.isSafeInteger(n) && n > 0 ? n : 1000000;
+})();
 const FDSN_NETWORK = "ES";
 const FDSN_GAP_MS = 1500; // longer than the 500 ms frame interval: a real gap
 
@@ -332,6 +337,7 @@ async function fdsnFrames({ fromMs, toMs, limit }) {
 const fdsn = FDSN_ENABLED
   ? createFdsnService({
       port: FDSN_PORT, host: FDSN_HOST, network: FDSN_NETWORK,
+      maxFrames: FDSN_MAX_FRAMES,
       stationMeta: fdsnStationContext,
       stationXml: async (level) => {
         const meta = await fdsnStationContext();

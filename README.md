@@ -312,13 +312,15 @@ CSV 欄位固定為 `tsIso, receivedAtIso, frameId, count, intensity, a, pga, rm
 
 加上 `--fdsn`（或環境變數 `ES_NET_FDSN=1`）會啟動一個輕量 HTTP 服務，預設埠 **3030**（`--fdsn-port`／`ES_NET_FDSN_PORT`），預設綁 `0.0.0.0` 讓區網可用（`--fdsn-host`／`ES_NET_FDSN_HOST` 可改成只綁 `127.0.0.1`）。它完全用本機 SQLite 歷史回答，所以能查的範圍就是保留期內的資料。
 
+dataselect 的回應是**邊讀邊送**的串流，長視窗不會整份放進記憶體；每個頻道視窗的上限是 `--fdsn-max-frames`（`ES_NET_FDSN_MAX_FRAMES`，預設 `1000000` 幀，2 Hz 下約六天），超過才回 `413`。
+
 | 服務 | 路徑 | 回什麼 | 什麼時候用 |
 |---|---|---|---|
 | station | `/fdsnws/station/1/query` | StationXML：測站與頻道中繼資料、座標、取樣率、靈敏度 | 客戶端先問「這台裝置有哪些頻道、在哪裡」 |
 | dataselect | `/fdsnws/dataselect/1/query` | miniSEED 波形檔（資料本身） | 「把 12/14 06:00–06:01 的 SNZ 波形給我」 |
 | availability | `/fdsnws/availability/1/query` | 有資料的時段清單（extent），不含波形 | 先問「哪些時段有資料、哪裡有洞」，再決定抓哪一段 |
 
-三者都有 `/version` 與 `/application.wadl`（ObsPy 建立 `Client` 時會先讀 WADL）。查詢參數同時接受短名（`net`／`sta`／`loc`／`cha`／`starttime`／`endtime`）與長名（`network`／`station`／`location`／`channel`／`start`／`end`）；station 另接受 `minlatitude`／`maxlatitude`／`minlongitude`／`maxlongitude` 與 `level`、`format`，availability 支援 `format=xml|json|text`。參數錯誤回 `400`、查無資料回 `404`（`nodata=204` 改回空內容）、申請超過 20,000 幀回 `413`。
+三者都有 `/version` 與 `/application.wadl`（ObsPy 建立 `Client` 時會先讀 WADL）。查詢參數同時接受短名（`net`／`sta`／`loc`／`cha`／`starttime`／`endtime`）與長名（`network`／`station`／`location`／`channel`／`start`／`end`）；station 另接受 `minlatitude`／`maxlatitude`／`minlongitude`／`maxlongitude` 與 `level`、`format`，availability 支援 `format=xml|json|text`。頻道代碼支援 FDSN 的 `?`（單一字元）與 `*`（任意長度）萬用字元，例如 `SN?`、`BH?,HH?,SH?` 都能正確比對；`loc=--` 與空值代表「不指定位置」。參數錯誤回 `400`、查無資料回 `404`（`nodata=204` 改回空內容）、超過 `--fdsn-max-frames` 回 `413`。
 
 `format=text` 依 FDSN 規格輸出管線分隔的資料列，第一行是 `#` 開頭的欄位說明（客戶端會略過）。`level=station` 每列 8 欄（`Network|Station|Latitude|Longitude|Elevation|SiteName|StartTime|EndTime`），`level=channel` 每列 17 欄（多了 `Location|Channel|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate`）；時間是 `YYYY-MM-DDTHH:MM:SS.mmmm`（UTC，四位小數，結尾留空表示仍在運行）。QuakeNeko 這類客戶端會嚴格檢查欄位數，這兩種欄數不能任意增減。
 

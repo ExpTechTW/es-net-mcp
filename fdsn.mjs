@@ -59,9 +59,22 @@ export class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
+// FDSN codes take two wildcards: "*" matches any run of characters and "?"
+// exactly one. Clients lean on them for channels ("SN?", "BH?,HH?,SH?,EH?"),
+// so a literal comparison silently rejects every request they make.
+function patternToRegExp(pattern) {
+  const escaped = String(pattern).replace(/[.*+?^${}()|[\]\\]/g, (ch) => (ch === "*" ? ".*" : ch === "?" ? "." : `\\${ch}`));
+  return new RegExp(`^${escaped}$`, "i");
+}
+
 function matches(list, value) {
   if (!list) return true;
-  return list.some((entry) => entry === "*" || entry.toUpperCase() === String(value).toUpperCase());
+  const target = String(value ?? "");
+  return list.some((entry) => {
+    if (entry === "*") return true;
+    if (entry.includes("*") || entry.includes("?")) return patternToRegExp(entry).test(target);
+    return entry.toUpperCase() === target.toUpperCase();
+  });
 }
 
 // FDSN spells the empty location code "--", and clients also send it when they
@@ -218,7 +231,9 @@ function send(res, status, type, body, extra = {}) {
 export function createFdsnService({
   port = 3030, host = "0.0.0.0", network = "ES",
   stationMeta, stationXml, frames, availability,
-  maxFrames = 20000, log = () => {},
+  // Records are streamed, so this is a runaway guard rather than a memory
+  // bound: one million frames is about six days at the device's 2 Hz frame rate.
+  maxFrames = 1000000, log = () => {},
 } = {}) {
   const stats = { requests: 0, station: 0, dataselect: 0, availability: 0, errors: 0, bytes: 0, lastPath: null, startedAt: null, recent: [] };
 
@@ -243,53 +258,73 @@ export function createFdsnService({
     return send(res, 200, MEDIA.xml, await stationXml(level));
   }
 
-  async function handleDataselect(url, res) {
-    const meta = await stationMeta();
-    const nets = splitList(pick(url.searchParams, "net", "network"));
-    const stas = splitList(pick(url.searchParams, "sta", "station"));
-    const locs = locationFilter(pick(url.searchParams, "loc", "location"));
-    const chas = splitList(pick(url.searchParams, "cha", "channel"));
-    const nodata = (pick(url.searchParams, "nodata") ?? "404").toLowerCase();
-    if (!["404", "204"].includes(nodata)) throw new HttpError(400, `invalid nodata: ${nodata}`);
-    const noData = () => send(res, nodata === "204" ? 204 : 404, MEDIA.text, nodata === "204" ? "" : "no data available\n");
-
-    if (!matches(nets, network) || !matches(stas, meta.station) || !matches(locs, meta.location)) return noData();
-    const wanted = meta.channels.filter((channel) => matches(chas, channel));
-    if (!wanted.length) return noData();
-
-    const coverage = await availability({ fromMs: null, toMs: null, channels: meta.channels });
-    const fromMs = parseTime(pick(url.searchParams, "starttime", "start"), coverage.fromMs);
-    const toMs = parseTime(pick(url.searchParams, "endtime", "end"), coverage.toMs);
-    if (fromMs == null || toMs == null) return noData();
-    const part = await dataselectOne({ net: network, sta: meta.station, loc: null, chas, fromMs, toMs, meta });
-    if (!part) return noData();
-    return send(res, 200, MEDIA.mseed, part.body, {
-      "content-disposition": `attachment; filename="${network}.${meta.station}.${part.records}records.mseed"`,
-    });
-  }
-
-  // One channel window, as used by the GET form and by every bulk line.
-  async function dataselectOne({ net, sta, loc, chas, fromMs, toMs, meta }) {
-    if (!matches([net], network) || !matches([sta], meta.station)) return null;
-    const locs = locationFilter(loc);
-    if (locs && !matches(locs, meta.location)) return null;
-    const wanted = meta.channels.filter((channel) => matches(chas, channel));
-    if (!wanted.length) return null;
-    if (toMs <= fromMs) throw new HttpError(400, "endtime must be after starttime");
-    const page = await frames({ fromMs, toMs, channels: wanted, limit: maxFrames });
-    if (page.truncated) throw new HttpError(413, `request would exceed ${maxFrames} frames; narrow ${net}.${sta}.${loc ?? ""}.${(chas ?? []).join(",")}`);
-    if (!page.frames.length) return null;
-    const chunks = [];
+  // Dataselect answers are streamed record by record: a long history window
+  // must not be buffered in memory, and nothing is written until a record
+  // exists, so the 404/204 answer is still decided before the first byte.
+  async function streamOne({ wanted, fromMs, toMs, meta, write }) {
     const writer = createMseedWriter({
-      sink: { write: (buf) => chunks.push(buf) },
+      sink: { write },
       rate: meta.sampleRate, network, station: meta.station, location: meta.location,
       channels: wanted, axes: wanted.map((channel) => CHANNEL_AXES[channel] ?? "z"),
     });
-    for (const frame of page.frames) writer.pushFrame(frame.ts, frame);
-    const summary = writer.close();
-    const body = Buffer.concat(chunks);
-    stats.bytes += body.length;
-    return { body, records: summary.records };
+    const pageSize = 2000;
+    let from = fromMs, seen = 0;
+    for (;;) {
+      const page = await frames({ fromMs: from, toMs, channels: wanted, limit: pageSize });
+      for (const frame of page.frames) writer.pushFrame(frame.ts, frame);
+      seen += page.frames.length;
+      if (page.frames.length < pageSize) break;
+      if (seen >= maxFrames) throw new HttpError(413, `window exceeds ${maxFrames} frames; narrow ${wanted.join("/")}`);
+      from = page.frames.at(-1).receivedAt + 1;
+    }
+    return writer.close();
+  }
+
+  async function streamDataselect(reqs, res, { nodata, meta }) {
+    let sent = false, records = 0;
+    const write = (buf) => {
+      if (!sent) {
+        sent = true;
+        res.writeHead(200, {
+          "content-type": MEDIA.mseed, "cache-control": "no-store",
+          "content-disposition": `attachment; filename="${network}.${meta.station}.mseed"`,
+        });
+      }
+      stats.bytes += buf.length;
+      res.write(buf);
+    };
+    for (const request of reqs) {
+      if (!matches([request.net], network) || !matches([request.sta], meta.station)) continue;
+      const locs = locationFilter(request.loc);
+      if (locs && !matches(locs, meta.location)) continue;
+      const wanted = meta.channels.filter((channel) => matches(request.chas, channel));
+      if (!wanted.length) continue;
+      if (!Number.isFinite(request.fromMs) || !Number.isFinite(request.toMs)) throw new HttpError(400, "starttime and endtime are required");
+      if (request.toMs <= request.fromMs) throw new HttpError(400, "endtime must be after starttime");
+      records += (await streamOne({ wanted, fromMs: request.fromMs, toMs: request.toMs, meta, write })).records;
+    }
+    if (!sent) return send(res, nodata === "204" ? 204 : 404, MEDIA.text, nodata === "204" ? "" : "no data available\n");
+    res.end();
+    return { records };
+  }
+
+  async function handleDataselect(url, res) {
+    const meta = await stationMeta();
+    const nodata = (pick(url.searchParams, "nodata") ?? "404").toLowerCase();
+    if (!["404", "204"].includes(nodata)) throw new HttpError(400, `invalid nodata: ${nodata}`);
+    const coverage = await availability({ fromMs: null, toMs: null, channels: meta.channels });
+    const fromMs = parseTime(pick(url.searchParams, "starttime", "start"), coverage.fromMs);
+    const toMs = parseTime(pick(url.searchParams, "endtime", "end"), coverage.toMs);
+    if (fromMs == null || toMs == null) {
+      return send(res, nodata === "204" ? 204 : 404, MEDIA.text, nodata === "204" ? "" : "no data available\n");
+    }
+    return streamDataselect([{
+      net: pick(url.searchParams, "net", "network") ?? network,
+      sta: pick(url.searchParams, "sta", "station") ?? meta.station,
+      loc: pick(url.searchParams, "loc", "location"),
+      chas: splitList(pick(url.searchParams, "cha", "channel")),
+      fromMs, toMs,
+    }], res, { nodata, meta });
   }
 
   // fdsnws-dataselect also accepts bulk POST requests: one
@@ -323,22 +358,14 @@ export function createFdsnService({
     const nodata = (pick(new URL(req.url, "http://localhost").searchParams, "nodata") ?? "404").toLowerCase();
     if (!["404", "204"].includes(nodata)) throw new HttpError(400, `invalid nodata: ${nodata}`);
     const coverage = await availability({ fromMs: null, toMs: null, channels: meta.channels });
-    const requests = parseBulkBody(await readBody(req));
-    const bodies = [];
-    let records = 0;
-    for (const request of requests) {
-      const fromMs = parseTime(request.start, null);
-      const toMs = parseTime(request.end, null) ?? coverage.toMs;
-      if (fromMs == null) throw new HttpError(400, `bad start time: ${request.start}`);
-      const part = await dataselectOne({ net: request.net, sta: request.sta, loc: request.loc, chas: [request.cha], fromMs, toMs, meta });
-      if (part) { bodies.push(part.body); records += part.records; }
-    }
-    if (!bodies.length) {
-      return send(res, nodata === "204" ? 204 : 404, MEDIA.text, nodata === "204" ? "" : "no data available\n");
-    }
-    return send(res, 200, MEDIA.mseed, Buffer.concat(bodies), {
-      "content-disposition": `attachment; filename="${network}.${meta.station}.${records}records.mseed"`,
-    });
+    const requests = parseBulkBody(await readBody(req)).map((line) => ({
+      net: line.net, sta: line.sta, loc: line.loc, chas: [line.cha],
+      fromMs: parseTime(line.start, null),
+      toMs: parseTime(line.end, null) ?? coverage.toMs,
+    }));
+    const bad = requests.find((request) => !Number.isFinite(request.fromMs));
+    if (bad) throw new HttpError(400, `bad start time in ${bad.net}.${bad.sta}.${bad.loc}.${bad.chas.join(",")}`);
+    return streamDataselect(requests, res, { nodata, meta });
   }
 
   async function handleAvailability(url, res) {
@@ -418,6 +445,9 @@ export function createFdsnService({
       stats.recent.unshift({ at: Date.now(), status, path, message: e && e.message ? e.message : String(e) });
       if (stats.recent.length > 10) stats.recent.length = 10;
       log(`[fdsn] ${status} ${path}: ${e && e.message ? e.message : e}`);
+      // Once a dataselect answer is streaming, the status line is already gone:
+      // the only honest report left is closing the connection.
+      if (res.headersSent) { try { res.destroy(); } catch { /* already gone */ } return; }
       return send(res, status, MEDIA.text, `Error ${status}: ${e && e.message ? e.message : e}\n`);
     }
   });
