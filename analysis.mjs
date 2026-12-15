@@ -110,6 +110,22 @@ export const ANALYSIS_TOOLS = [
     clipLevel: { type: 'number', exclusiveMinimum: 0, default: 4, description: 'Absolute sample value counted as clipped.' },
     maxFlatSamples: integer(2, 10000, 10, 'Identical consecutive samples per axis that count as a flatline run.'),
   }),
+  tool('get_noise_hourly_profile', 'Background vibration by hour of day across several days: per-hour PGA quantiles and frame counts, so quiet hours, diurnal traffic noise and quiet-morning patterns become visible.', {
+    ...range, ...cadence,
+    days: integer(1, 365, 7, 'Lookback in days used when from is omitted, so each hour of day collects several samples.'),
+    utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes for the local hour of day, default Taiwan UTC+8.'),
+  }),
+  tool('get_signal_quality_timeline', 'Per-window sensor quality over a range: the range is split into equal windows and each one reports its own quality flags, so the moment a sensor starts clipping, flatlining or drifting is visible.', {
+    ...range, ...cadence,
+    windows: integer(2, 96, 24, 'Number of equal windows the range is split into; each window reads its own waveform.'),
+    clipLevel: { type: 'number', exclusiveMinimum: 0, default: 4, description: 'Absolute sample value counted as clipped.' },
+    maxFlatSamples: integer(2, 10000, 10, 'Identical consecutive samples per axis that count as a flatline run.'),
+  }),
+  tool('get_spectral_trend', 'How the frequency content moves across a range: per-window dominant frequency, spectral centroid and band energy shares, plus how far the centroid drifted per hour.', {
+    ...range, ...cadence,
+    windows: integer(2, 96, 24, 'Number of equal windows the range is split into; each window runs its own FFT.'),
+    axis: { type: 'string', enum: ['vector', 'x', 'y', 'z'], default: 'vector', description: 'vector sums the three axis spectra.' },
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -188,6 +204,10 @@ export function analysisOptions(name, args, now = Date.now()) {
     throw new Error('quantile must be above 0.5 and below 1');
   }
   if (name === 'get_storage_forecast') o.now = now;
+  if (name === 'get_noise_hourly_profile' && args.from === undefined) {
+    // One day of history gives each hour of day a single sample; a week shows the pattern.
+    o.from = o.to - o.days * DAY;
+  }
   return o;
 }
 
@@ -423,23 +443,28 @@ function readWaveform(db, o) {
     WHERE recv_at >= ? AND recv_at < ? AND wav IS NOT NULL AND n > 0
     ORDER BY recv_at, id LIMIT 4000`).all(o.from, o.to);
   const x = [], y = [], z = [];
+  // Per-frame means keep the slow component of the signal, which a truncated
+  // oscillation inside one frame would otherwise hide.
+  const means = { x: [], y: [], z: [] };
   let first = null, last = null, frames = 0;
   for (const r of rows) {
     if (first == null) first = r.recv_at;
     if (r.recv_at - first >= o.windowMs) break;
     const buf = Buffer.from(r.wav);
     if (buf.length < r.n * 12) continue;
+    let sx = 0, sy = 0, sz = 0;
     for (let i = 0; i < r.n; i++) {
-      x.push(buf.readFloatLE(i * 12));
-      y.push(buf.readFloatLE(i * 12 + 4));
-      z.push(buf.readFloatLE(i * 12 + 8));
+      const vx = buf.readFloatLE(i * 12), vy = buf.readFloatLE(i * 12 + 4), vz = buf.readFloatLE(i * 12 + 8);
+      x.push(vx); y.push(vy); z.push(vz);
+      sx += vx; sy += vy; sz += vz;
     }
+    means.x.push(sx / r.n); means.y.push(sy / r.n); means.z.push(sz / r.n);
     last = r.recv_at;
     frames++;
   }
-  if (!frames) return { x, y, z, frames: 0, sampleRateHz: null, firstAt: null };
+  if (!frames) return { x, y, z, means, frames: 0, sampleRateHz: null, firstAt: null };
   const spanMs = Math.max(o.frameMs, last - first + o.frameMs);
-  return { x, y, z, frames, sampleRateHz: x.length * 1000 / spanMs, firstAt: iso(first) };
+  return { x, y, z, means, frames, sampleRateHz: x.length * 1000 / spanMs, firstAt: iso(first) };
 }
 
 function fft(re, im) {
@@ -1001,15 +1026,10 @@ function adaptiveThreshold(db, o) {
   };
 }
 
-function signalQuality(db, o) {
-  const w = readWaveform(db, o);
-  const base = { windowMs: o.windowMs, sampleRateHz: null, samples: 0, frames: 0, windowStart: null,
-    coveredMs: 0, clipLevel: o.clipLevel, maxFlatSamples: o.maxFlatSamples, axes: null,
-    level: 'unknown', warnings: ['no_waveform'] };
-  if (!w.frames || w.x.length < 2) return base;
+// Per-axis quality of one waveform read; get_signal_quality and its timeline share it.
+function axesQuality(w, o) {
   const fs = w.sampleRateHz;
   const firstMs = Date.parse(w.firstAt);
-  const samples = w.x.length;
   const axes = {};
   const warnings = [];
   for (const [key, signal] of [['x', w.x], ['y', w.y], ['z', w.z]]) {
@@ -1033,12 +1053,24 @@ function signalQuality(db, o) {
     const slope = denom ? (n * sxy - sx * sy) / denom : 0; // per sample
     const driftAcrossWindow = slope * (n - 1);
     const flatSamples = longestFlat ? longestFlat + 1 : 0;
+    // A window that does not contain whole periods also leans one way, so drift
+    // additionally requires the frame means to move in one direction.
+    const series = w.means?.[key] ?? [];
+    let up = 0, down = 0;
+    for (let i = 1; i < series.length; i++) {
+      if (series[i] > series[i - 1]) up++;
+      else if (series[i] < series[i - 1]) down++;
+    }
+    const steps = Math.max(1, up + down);
+    const trendAgreement = series.length > 1 ? +Math.max(up, down) / steps : null;
     const flags = [];
     if (std === 0) flags.push('dead_axis');
     // A wholly constant axis is already dead; flatline means a stuck run inside a live one.
     if (flatSamples >= o.maxFlatSamples && !(std === 0 && flatSamples === n)) flags.push('flatline');
     if (clipped) flags.push('clipping');
-    if (std > 0 && Math.abs(driftAcrossWindow) > 0.25 * std) flags.push('drift');
+    // A window holding a whole number of periods cannot lean this far; below half
+    // the spread the lean is the truncation of the last period, not sensor drift.
+    if (std > 0 && Math.abs(driftAcrossWindow) > 0.5 * std && series.length >= 4 && trendAgreement >= 0.8) flags.push('drift');
     for (const flag of flags) warnings.push(`${flag}_${key}`);
     const round = v => v == null || !Number.isFinite(v) ? null : +v.toPrecision(6);
     axes[key] = {
@@ -1049,12 +1081,186 @@ function signalQuality(db, o) {
       longestFlatAt: flatSamples ? new Date(firstMs + (longestFlatAt / fs) * 1000).toISOString() : null,
       driftPerHour: round(slope * fs * 3600), driftAcrossWindow: round(driftAcrossWindow),
       driftToStdRatio: std > 0 ? round(Math.abs(driftAcrossWindow) / std) : null,
+      trendAgreement,
       flags,
     };
   }
-  return { ...base, sampleRateHz: +fs.toPrecision(6), samples, frames: w.frames, windowStart: w.firstAt,
-    coveredMs: +(((samples - 1) / fs) * 1000).toFixed(1), axes,
+  return { axes, warnings };
+}
+
+function signalQuality(db, o) {
+  const w = readWaveform(db, o);
+  const base = { windowMs: o.windowMs, sampleRateHz: null, samples: 0, frames: 0, windowStart: null,
+    coveredMs: 0, clipLevel: o.clipLevel, maxFlatSamples: o.maxFlatSamples, axes: null,
+    level: 'unknown', warnings: ['no_waveform'] };
+  if (!w.frames || w.x.length < 2) return base;
+  const samples = w.x.length;
+  const { axes, warnings } = axesQuality(w, o);
+  return { ...base, sampleRateHz: +w.sampleRateHz.toPrecision(6), samples, frames: w.frames, windowStart: w.firstAt,
+    coveredMs: +(((samples - 1) / w.sampleRateHz) * 1000).toFixed(1), axes,
     level: warnings.length ? 'warning' : 'ok', warnings };
+}
+
+// Split [from, to) into equal windows: a long range then costs one waveform read
+// per window instead of one giant read that the row limit would cut short.
+function windowSpans(o, count) {
+  const step = (o.to - o.from) / count;
+  const spans = [];
+  for (let i = 0; i < count; i++) {
+    spans.push({
+      from: o.from + Math.round(i * step),
+      to: i === count - 1 ? o.to : o.from + Math.round((i + 1) * step),
+    });
+  }
+  return { stepMs: Math.round(step), spans };
+}
+
+function hourlyProfile(db, o) {
+  const shift = o.utcOffsetMinutes * 60000;
+  const bucket = `CAST((((recv_at + ?) / 3600000) % 24) AS INTEGER)`;
+  const rows = db.prepare(`WITH ranked AS (
+      SELECT ${bucket} AS hour, pga, intensity,
+        ROW_NUMBER() OVER (PARTITION BY ${bucket} ORDER BY pga) AS pos,
+        COUNT(*) OVER (PARTITION BY ${bucket}) AS total
+      FROM frames WHERE ${windowSql} AND ${valid}
+    ) SELECT hour, COUNT(*) AS frames, MAX(pga) AS maxPga, AVG(pga) AS avgPga,
+      MAX(CASE WHEN pos = CAST(total * 0.5 + 0.999999 AS INTEGER) THEN pga END) AS p50,
+      MAX(CASE WHEN pos = CAST(total * 0.95 + 0.999999 AS INTEGER) THEN pga END) AS p95,
+      MAX(intensity) AS maxIntensity
+    FROM ranked GROUP BY hour ORDER BY hour`).all(shift, shift, shift, o.from, o.to);
+  const total = rows.reduce((s, r) => s + r.frames, 0);
+  const round = v => v == null || !Number.isFinite(v) ? null : +Number(v).toPrecision(6);
+  const hours = rows.map(r => ({
+    hour: r.hour,
+    frames: r.frames,
+    sharePct: total ? +(100 * r.frames / total).toFixed(2) : 0,
+    pga: { p50: round(r.p50), p95: round(r.p95), avg: round(r.avgPga), max: round(r.maxPga) },
+    maxIntensity: round(r.maxIntensity),
+  }));
+  const ranked = hours.filter(h => h.pga.p95 != null).sort((a, b) => a.pga.p95 - b.pga.p95);
+  const spanDays = +((o.to - o.from) / DAY).toFixed(2);
+  const missingHours = [];
+  for (let h = 0; h < 24; h++) if (!rows.some(r => r.hour === h)) missingHours.push(h);
+  const warnings = [];
+  if (!total) warnings.push('no_frames');
+  if (spanDays < 3) warnings.push('short_span');
+  if (missingHours.length) warnings.push('missing_hours');
+  return {
+    from: iso(o.from), to: iso(o.to), utcOffsetMinutes: o.utcOffsetMinutes, days: o.days,
+    spanDays, frames: total, hourCount: hours.length, hours,
+    quietestHour: ranked.length ? ranked[0].hour : null,
+    loudestHour: ranked.length ? ranked[ranked.length - 1].hour : null,
+    missingHours,
+    level: total ? 'ok' : 'unknown', warnings,
+  };
+}
+
+function qualityTimeline(db, o) {
+  const { stepMs, spans } = windowSpans(o, o.windows);
+  const entries = [];
+  const counts = {};
+  let firstWarning = null;
+  let analysed = 0;
+  for (const span of spans) {
+    const w = readWaveform(db, { ...o, from: span.from, to: span.to, windowMs: span.to - span.from });
+    const entry = { from: iso(span.from), to: iso(span.to), windowMs: span.to - span.from,
+      frames: w.frames, samples: w.x.length,
+      sampleRateHz: w.sampleRateHz == null ? null : +w.sampleRateHz.toPrecision(6),
+      missing: !w.frames || w.x.length < 2, level: 'unknown', warnings: [], axes: {} };
+    if (entry.missing) {
+      entry.warnings = ['no_waveform'];
+    } else {
+      analysed++;
+      const q = axesQuality(w, o);
+      entry.warnings = q.warnings;
+      entry.level = q.warnings.length ? 'warning' : 'ok';
+      for (const key of ['x', 'y', 'z']) {
+        const a = q.axes[key];
+        entry.axes[key] = { flags: a.flags, mean: a.mean, rms: a.rms, clippedPct: a.clippedPct,
+          driftPerHour: a.driftPerHour, trendAgreement: a.trendAgreement };
+      }
+      for (const name of q.warnings) counts[name] = (counts[name] || 0) + 1;
+      if (!firstWarning && q.warnings.length) firstWarning = { from: entry.from, to: entry.to, warnings: q.warnings };
+    }
+    entries.push(entry);
+  }
+  const flagCounts = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([flag, windows]) => ({ flag, windows }));
+  const warnings = [];
+  if (!analysed) warnings.push('no_waveform');
+  else if (analysed < entries.length) warnings.push('windows_without_waveform');
+  return {
+    from: iso(o.from), to: iso(o.to), windows: o.windows, stepMs, stepSpan: stepMs,
+    analysed, clipLevel: o.clipLevel, maxFlatSamples: o.maxFlatSamples,
+    level: !analysed ? 'unknown' : flagCounts.length ? 'warning' : 'ok',
+    flagCounts, firstWarning, warnings, entries,
+  };
+}
+
+// One window of spectral content: dominant frequency, centroid and band shares.
+function spectralWindow(w, o) {
+  if (!w.frames || w.x.length < 8) return null;
+  const fs = w.sampleRateHz;
+  const axes = o.axis === 'vector' ? ['x', 'y', 'z'] : [o.axis];
+  let full = null;
+  for (const a of axes) {
+    const s = powerSpectrum(w[a], fs);
+    if (!full) full = { psd: s.psd, df: s.df };
+    else for (let k = 0; k < full.psd.length; k++) full.psd[k] += s.psd[k];
+  }
+  const { bands, totalEnergy } = bandShares(full);
+  let energy = 0, weighted = 0, peak = -1, peakFrequencyHz = 0;
+  for (let k = 1; k < full.psd.length; k++) {
+    const p = full.psd[k];
+    energy += p;
+    weighted += p * k * full.df;
+    if (p > peak) { peak = p; peakFrequencyHz = k * full.df; }
+  }
+  return { sampleRateHz: fs, samples: w.x.length, totalEnergy, bands,
+    centroidHz: energy ? weighted / energy : null, peakFrequencyHz };
+}
+
+function spectralTrend(db, o) {
+  const { stepMs, spans } = windowSpans(o, o.windows);
+  const entries = [];
+  let first = null, last = null;
+  const bandWeight = {};
+  let bandEnergy = 0;
+  for (const span of spans) {
+    const w = readWaveform(db, { ...o, from: span.from, to: span.to, windowMs: span.to - span.from });
+    const s = spectralWindow(w, o);
+    if (!s) {
+      entries.push({ from: iso(span.from), to: iso(span.to), frames: w.frames, missing: true });
+      continue;
+    }
+    const entry = { from: iso(span.from), to: iso(span.to), frames: w.frames, missing: false,
+      samples: s.samples, sampleRateHz: +s.sampleRateHz.toPrecision(6),
+      totalEnergy: +s.totalEnergy.toPrecision(6), bands: s.bands,
+      centroidHz: s.centroidHz == null ? null : +s.centroidHz.toFixed(3),
+      peakFrequencyHz: +s.peakFrequencyHz.toFixed(3) };
+    entries.push(entry);
+    for (const [name, share] of Object.entries(s.bands)) bandWeight[name] = (bandWeight[name] || 0) + share * s.totalEnergy;
+    bandEnergy += s.totalEnergy;
+    if (entry.centroidHz != null) {
+      if (!first) first = { at: entry.from, centroidHz: entry.centroidHz };
+      last = { at: entry.from, centroidHz: entry.centroidHz };
+    }
+  }
+  const analysed = entries.filter(e => !e.missing).length;
+  const averageBandShares = {};
+  for (const [name, weight] of Object.entries(bandWeight)) averageBandShares[name] = bandEnergy ? +(weight / bandEnergy).toFixed(4) : 0;
+  const dominantBand = Object.entries(averageBandShares).sort((a, b) => b[1] - a[1])[0];
+  const changeHz = first && last ? +(last.centroidHz - first.centroidHz).toFixed(3) : null;
+  const hours = (o.to - o.from) / 3600000;
+  const warnings = [];
+  if (!analysed) warnings.push('no_waveform');
+  else if (analysed < 2) warnings.push('too_few_windows');
+  if (analysed && analysed < entries.length) warnings.push('windows_without_waveform');
+  return {
+    from: iso(o.from), to: iso(o.to), windows: o.windows, stepMs, axis: o.axis, analysed,
+    centroid: { first, last, changeHz, changePerHourHz: changeHz == null || !hours ? null : +(changeHz / hours).toFixed(4) },
+    averageBandShares, dominantBand: dominantBand ? { band: dominantBand[0], share: dominantBand[1] } : null,
+    level: !analysed ? 'unknown' : 'ok', warnings, entries,
+  };
 }
 
 const EARTH_RADIUS_KM = 6371;
@@ -1193,6 +1399,9 @@ export function analyze(db, name, o) {
     case 'compare_periods': return { ...bounds, ...periodComparison(db, o) };
     case 'get_adaptive_threshold': return { ...bounds, ...adaptiveThreshold(db, o) };
     case 'get_signal_quality': return { ...bounds, ...signalQuality(db, o) };
+    case 'get_noise_hourly_profile': return { ...bounds, ...hourlyProfile(db, o) };
+    case 'get_signal_quality_timeline': return { ...bounds, ...qualityTimeline(db, o) };
+    case 'get_spectral_trend': return { ...bounds, ...spectralTrend(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

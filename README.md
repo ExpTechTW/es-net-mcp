@@ -245,11 +245,14 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `compare_periods` | 同一組參數比較兩個等長時段：幀數、樣本數、PGA／合成 RMS 分位數、峰值時間、強度與觸發幀數，附 `delta` 與 `level`（`louder`／`quieter`／`similar`） |
 | `get_adaptive_threshold` | 由區間內的背景推估建議警報門檻（分位數 × `margin`；背景太平時改用 `p50 + margin × (p95 − p50)`），並估算建議與現行門檻各會觸發幾幀 |
 | `get_signal_quality` | 逐軸訊號品質：卡住的區段、飽和裁切、線性漂移與死軸，回報旗標、發生時間與漂移率 |
+| `get_noise_hourly_profile` | 跨日的晝夜背景分布：以當地時刻 0–23 時分組的幀數、PGA 分位數與強度，指出最安靜與最吵的時段 |
+| `get_signal_quality_timeline` | 把區間切成等長視窗逐一檢查品質，回報每個視窗的旗標、各旗標出現次數與第一次告警的位置 |
+| `get_spectral_trend` | 頻率成分隨時間的變化：每個視窗的主頻、頻譜重心與頻帶占比，以及重心每小時漂移多少 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-以上 20 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+以上 23 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
 
@@ -284,6 +287,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 這週比上週吵多少 | `compare_periods` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","compareFrom":"2026-01-08T00:00:00+08:00"}` |
 | 警報門檻該設多少才合理 | `get_adaptive_threshold` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","margin":3}` |
 | 感測器是不是卡住或飽和了 | `get_signal_quality` | `{"from":"2026-01-01T03:12:00+08:00","windowMs":60000}` |
+| 這附近幾點最安靜、幾點最吵 | `get_noise_hourly_profile` | `{"days":14}` |
+| 感測器是什麼時候開始飄的 | `get_signal_quality_timeline` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","windows":24}` |
+| 背景的主頻這幾天有沒有改變 | `get_spectral_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","windows":48}` |
 | 產生 SeedLink 客戶端要的測站中繼資料 | `export_stationxml` | `{"path":"G:/tmp/ES.686D0.xml"}` |
 
 **時間與估計值**
@@ -394,7 +400,15 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 
 **訊號品質**
 
-`get_signal_quality` 讀取 `windowMs`（預設 30 秒）內的波形，逐軸回傳 `mean`／`std`／`rms`／`min`／`max`／`peakToPeak`、`clipped` 與 `clippedPct`（|樣本| ≥ `clipLevel`，預設 4，沿用 XYZ 單位）、`longestFlatSamples`／`longestFlatAt`（最長連續相同樣本，預設 10 個以上才算）以及 `driftPerHour`／`driftAcrossWindow`／`driftToStdRatio`（最小平方線性趨勢）。旗標有 `dead_axis`（整軸毫無變化）、`flatline`（活著的軸裡出現卡住的區段）、`clipping` 與 `drift`（視窗內漂移超過 0.25 倍標準差）；`warnings` 以 `旗標_軸` 形式列出（例如 `drift_x`），任一種出現時 `level` 為 `warning`。刻意不判定直流偏位：重力本身就會讓 z 軸帶固定偏移，所以只回報 `mean` 與漂移量，交由使用者判讀。時間窗內沒有波形時回傳 `axes: null` 與 `no_waveform`。
+`get_signal_quality` 讀取 `windowMs`（預設 30 秒）內的波形，逐軸回傳 `mean`／`std`／`rms`／`min`／`max`／`peakToPeak`、`clipped` 與 `clippedPct`（|樣本| ≥ `clipLevel`，預設 4，沿用 XYZ 單位）、`longestFlatSamples`／`longestFlatAt`（最長連續相同樣本，預設 10 個以上才算）以及 `driftPerHour`／`driftAcrossWindow`／`driftToStdRatio`（最小平方線性趨勢）與 `trendAgreement`（各幀平均值單向變化的比例）。旗標有 `dead_axis`（整軸毫無變化）、`flatline`（活著的軸裡出現卡住的區段）、`clipping` 與 `drift`：`drift` 需要視窗內漂移超過 0.5 倍標準差**且**至少 4 幀的平均值有 80% 以上同向，因為只取到不足整數個週期的振動也會略微傾斜，那不是感測器漂移。`warnings` 以 `旗標_軸` 形式列出（例如 `drift_x`），任一種出現時 `level` 為 `warning`。刻意不判定直流偏位：重力本身就會讓 z 軸帶固定偏移，所以只回報 `mean` 與漂移量，交由使用者判讀。時間窗內沒有波形時回傳 `axes: null` 與 `no_waveform`。
+
+**長期趨勢與退化**
+
+`get_noise_hourly_profile` 把區間內的幀依**當地時刻**分成 0–23 時（`utcOffsetMinutes` 預設 480），每小時回報幀數、占比、PGA 的 `p50`／`p95`／`avg`／`max` 與最大強度，並指出 `quietestHour`／`loudestHour`（以 `p95` 排序）。省略 `from` 時往回看 `days` 天（預設 7），讓每個時刻有數個樣本；只給一天的資料會回報 `short_span`，完全沒資料的時刻列在 `missingHours` 並回報 `missing_hours`。這種分布適合找維護時段，也讓日夜交通或機械噪音現形；單站只有一顆感測器，無法分辨噪音來自哪個方向。
+
+`get_signal_quality_timeline` 把 `from`／`to` 切成 `windows`（預設 24，最多 96）個等長視窗，逐窗讀取波形並套用與 `get_signal_quality` 相同的判定，回報每個視窗的 `level`、`warnings`、三軸 `flags`／`rms`／`clippedPct`／`driftPerHour`／`trendAgreement`，以及整段的 `flagCounts`（每個旗標出現幾個視窗）、`firstWarning`（第一次出現旗標的視窗）與 `analysed`。視窗內沒有波形（被保留期清掉或裝置離線）時該視窗標記 `missing`，全部都沒有波形時回報 `no_waveform`。成本與 `windows` 成正比，每個視窗各讀一次波形，所以長區間請減少視窗數。
+
+`get_spectral_trend` 用同樣的切窗方式，對每個視窗做一次 FFT（`axis` 預設 `vector`，即三軸頻譜相加），回報主頻 `peakFrequencyHz`、頻譜重心 `centroidHz`（能量加權的平均頻率）、總能量與固定頻帶占比，並彙總 `centroid`（第一／最後視窗、整段變化量與每小時變化量）、`averageBandShares` 與 `dominantBand`。重心上升通常代表高頻成分變多（機械、風、人為活動），下降則相反；掉幀或取樣率變動會讓頻率軸位移，判讀前先看 `sampleRateHz`。樣本少於 8 個的視窗不做 FFT。
 
 ## 本地微型資料庫（SQLite）
 

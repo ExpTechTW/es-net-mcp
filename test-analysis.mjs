@@ -13,7 +13,8 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_health_report', 'get_noise_baseline', 'detect_events', 'get_spectrum', 'get_band_energy',
   'get_event_detail', 'get_event_comparison', 'get_storage_forecast', 'get_sensor_uptime_analysis',
   'get_waveform_summary', 'get_polarization', 'compare_periods', 'get_adaptive_threshold',
-  'get_signal_quality', 'get_daily_report'];
+  'get_signal_quality', 'get_noise_hourly_profile', 'get_signal_quality_timeline', 'get_spectral_trend',
+  'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
 const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
@@ -59,10 +60,11 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 46);
+    assert.equal(new Set(tools).size, 49);
     const argsFor = name => name === 'get_daily_report' ? { date }
       : name === 'match_earthquakes' ? { ...range, threshold: 8, reports: [{ id: 't', time: new Date(start + 500).toISOString(), magnitude: 4 }] }
-      : name === 'get_event_comparison' || name === 'compare_periods' ? { ...range, compareFrom: start + 60000 } : range;
+      : name === 'get_event_comparison' || name === 'compare_periods' ? { ...range, compareFrom: start + 60000 }
+      : name === 'get_signal_quality_timeline' || name === 'get_spectral_trend' ? { ...range, windows: 2 } : range;
     for (const name of [...analysisNames, ...quakeNames]) {
       assert.ok(tools.includes(name));
       const result = await tool(name, argsFor(name));
@@ -668,6 +670,7 @@ async function testPeriodsAndThresholds() {
     assert.ok(quality.axes.y.flags.includes('dead_axis'));
     assert.ok(!quality.axes.y.flags.includes('flatline'), 'a wholly constant axis is dead, not flatlined');
     assert.ok(quality.axes.z.flags.includes('clipping'));
+    assert.ok(!quality.axes.z.flags.includes('drift'), 'a clean sine is not drift');
     assert.ok(quality.axes.z.clippedPct > 0);
     assert.deepEqual(quality.warnings, ['flatline_x', 'drift_x', 'dead_axis_y', 'clipping_z']);
     const relaxed = await wave.runAnalysis('get_signal_quality', {
@@ -680,6 +683,120 @@ async function testPeriodsAndThresholds() {
     assert.equal(none.axes, null);
     assert.equal(none.level, 'unknown');
     assert.deepEqual(none.warnings, ['no_waveform']);
+  } finally { wave.close(); }
+}
+
+async function testLongTermTrends() {
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  assert.ok(store.enabled, store.reason);
+  try {
+    // Three local days at one frame per hour: quiet at 04:00, loud at 09:00.
+    const base = Date.parse('2025-01-01T00:00:00+08:00');
+    for (let day = 0; day < 3; day++) {
+      for (let hour = 0; hour < 24; hour++) {
+        const at = base + day * 86400000 + hour * 3600000 + 60000;
+        const pga = hour === 4 ? 0.2 : hour === 9 ? 8 : 1;
+        store.insertFrame({ receivedAt: at, ts: at - 10, frameId: day * 24 + hour,
+          x: [pga], y: [0], z: [0], sensorOnline: true, intensity: pga });
+      }
+    }
+    const profile = await store.runAnalysis('get_noise_hourly_profile', { from: base, to: base + 3 * 86400000 });
+    assert.equal(profile.hourCount, 24);
+    assert.equal(profile.spanDays, 3);
+    assert.equal(profile.frames, 72);
+    assert.equal(profile.quietestHour, 4);
+    assert.equal(profile.loudestHour, 9);
+    assert.equal(profile.hours.find(h => h.hour === 9).pga.p95, 8);
+    assert.equal(profile.hours.find(h => h.hour === 4).pga.p50, 0.2);
+    assert.deepEqual(profile.missingHours, []);
+    assert.deepEqual(profile.warnings, []);
+    assert.equal(profile.level, 'ok');
+    // The hour of day follows the requested offset, not UTC.
+    const utc = await store.runAnalysis('get_noise_hourly_profile', { from: base, to: base + 3 * 86400000, utcOffsetMinutes: 0 });
+    assert.equal(utc.loudestHour, 1, 'UTC+8 09:00 is 01:00 UTC');
+    assert.equal(utc.quietestHour, 20, 'UTC+8 04:00 is 20:00 UTC the day before');
+    const short = await store.runAnalysis('get_noise_hourly_profile', { from: base, to: base + 86400000 });
+    assert.ok(short.warnings.includes('short_span'));
+    const empty = await store.runAnalysis('get_noise_hourly_profile', { from: base + 30 * 86400000, to: base + 31 * 86400000 });
+    assert.equal(empty.level, 'unknown');
+    assert.equal(empty.quietestHour, null);
+    assert.ok(empty.warnings.includes('no_frames'));
+    // A few hours of data leave most of the day unmeasured, which the profile says.
+    const sparse = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+    try {
+      for (let hour = 0; hour < 3; hour++) {
+        const at = base + hour * 3600000;
+        sparse.insertFrame({ receivedAt: at, ts: at, frameId: hour, x: [1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+      }
+      const partial = await sparse.runAnalysis('get_noise_hourly_profile', { from: base, to: base + 86400000 });
+      assert.equal(partial.missingHours.length, 21);
+      assert.ok(partial.warnings.includes('missing_hours'));
+    } finally { sparse.close(); }
+  } finally { store.close(); }
+
+  const wave = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  assert.ok(wave.enabled, wave.reason);
+  try {
+    // Four five-second windows: the first two are clean 5 Hz, the last two clip at 2 Hz.
+    for (let win = 0; win < 4; win++) {
+      const amp = win < 2 ? 1.5 : 6;
+      const freq = win < 2 ? 5 : 2;
+      for (let i = 0; i < 10; i++) {
+        const x = [], y = [], z = [];
+        for (let k = 0; k < 25; k++) {
+          const t = (i * 25 + k) / 50;
+          x.push(amp * Math.sin(2 * Math.PI * freq * t));
+          y.push(0.2 * Math.sin(2 * Math.PI * 7 * t));
+          z.push(0.3 * Math.sin(2 * Math.PI * 3 * t));
+        }
+        const at = start + win * 5000 + i * 500;
+        wave.insertFrame({ receivedAt: at, ts: at, frameId: win * 10 + i, x, y, z, sensorOnline: true, intensity: 1 });
+      }
+    }
+    const timeline = await wave.runAnalysis('get_signal_quality_timeline', {
+      from: start, to: start + 20000, windows: 4, clipLevel: 4,
+    });
+    assert.equal(timeline.analysed, 4);
+    assert.equal(timeline.stepMs, 5000);
+    assert.equal(timeline.level, 'warning');
+    assert.deepEqual(timeline.entries[0].axes.x.flags, [], 'a clean window carries no flag');
+    assert.deepEqual(timeline.entries[3].axes.x.flags, ['clipping']);
+    assert.ok(timeline.entries[3].axes.x.clippedPct > 50);
+    assert.deepEqual(timeline.flagCounts, [{ flag: 'clipping_x', windows: 2 }]);
+    assert.equal(timeline.firstWarning.warnings.join(','), 'clipping_x', 'the first warning is where clipping starts');
+    assert.equal(timeline.entries[2].from, new Date(start + 10000).toISOString());
+    const relaxed = await wave.runAnalysis('get_signal_quality_timeline', {
+      from: start, to: start + 20000, windows: 4, clipLevel: 8,
+    });
+    assert.equal(relaxed.level, 'ok', 'a clip level above the signal clears every flag');
+    assert.deepEqual(relaxed.flagCounts, []);
+    const noWave = await wave.runAnalysis('get_signal_quality_timeline', {
+      from: start + 600000, to: start + 660000, windows: 3,
+    });
+    assert.equal(noWave.analysed, 0);
+    assert.equal(noWave.level, 'unknown');
+    assert.deepEqual(noWave.warnings, ['no_waveform']);
+
+    const trend = await wave.runAnalysis('get_spectral_trend', { from: start, to: start + 20000, windows: 4 });
+    assert.equal(trend.analysed, 4);
+    assert.equal(trend.axis, 'vector');
+    assert.ok(trend.entries[0].peakFrequencyHz > 4.5 && trend.entries[0].peakFrequencyHz < 5.5);
+    assert.ok(trend.entries[3].peakFrequencyHz > 1.5 && trend.entries[3].peakFrequencyHz < 2.5);
+    assert.ok(trend.centroid.first.centroidHz > 4.5, 'the first window sits near 5 Hz');
+    assert.ok(trend.centroid.last.centroidHz < 2.5, 'the last window sits near 2 Hz');
+    assert.ok(trend.centroid.changeHz < -2);
+    assert.equal(trend.dominantBand.band, '1-5Hz');
+    assert.ok(trend.averageBandShares['1-5Hz'] > 0.9);
+    assert.deepEqual(trend.warnings, []);
+    assert.equal(trend.level, 'ok');
+    const yAxis = await wave.runAnalysis('get_spectral_trend', { from: start, to: start + 20000, windows: 2, axis: 'y' });
+    assert.ok(yAxis.entries[0].peakFrequencyHz > 6.5 && yAxis.entries[0].peakFrequencyHz < 7.5, 'axis y holds the 7 Hz signal');
+    const noSpectrum = await wave.runAnalysis('get_spectral_trend', { from: start + 600000, to: start + 660000, windows: 4 });
+    assert.equal(noSpectrum.analysed, 0);
+    assert.equal(noSpectrum.level, 'unknown');
+    assert.equal(noSpectrum.dominantBand, null);
+    assert.equal(noSpectrum.centroid.changeHz, null);
+    assert.deepEqual(noSpectrum.warnings, ['no_waveform']);
   } finally { wave.close(); }
 }
 
@@ -722,6 +839,17 @@ if (!isMainThread) {
   assert.equal(analysisOptions('get_signal_quality', {}).windowMs, 30000);
   assert.equal(analysisOptions('get_signal_quality', {}).clipLevel, 4);
   assert.equal(analysisOptions('get_signal_quality', {}).maxFlatSamples, 10);
+  assert.equal(analysisOptions('get_noise_hourly_profile', {}).days, 7);
+  assert.equal(analysisOptions('get_noise_hourly_profile', {}).utcOffsetMinutes, 480);
+  assert.throws(() => analysisOptions('get_noise_hourly_profile', { days: 0 }), /Invalid/);
+  assert.equal(analysisOptions('get_noise_hourly_profile', {}, 2000000000000).from, 2000000000001 - 7 * 86400000,
+  'without from the profile looks back the configured number of days');
+  assert.equal(analysisOptions('get_noise_hourly_profile', { from: start, to: start + 1000 }, 2000000000000).from, start);
+  assert.equal(analysisOptions('get_signal_quality_timeline', {}).windows, 24);
+  assert.throws(() => analysisOptions('get_signal_quality_timeline', { windows: 1 }), /Invalid/);
+  assert.throws(() => analysisOptions('get_signal_quality_timeline', { windows: 97 }), /Invalid/);
+  assert.equal(analysisOptions('get_spectral_trend', {}).windows, 24);
+  assert.equal(analysisOptions('get_spectral_trend', {}).axis, 'vector');
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
@@ -735,7 +863,8 @@ if (!isMainThread) {
       testEventTools();
       testEarthquakeMatching();
       testWaveformAndPolarization();
-      testPeriodsAndThresholds();
+      await testPeriodsAndThresholds();
+      await testLongTermTrends();
       testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');
