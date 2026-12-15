@@ -322,6 +322,8 @@ CSV 欄位固定為 `tsIso, receivedAtIso, frameId, count, intensity, a, pga, rm
 
 `format=text` 依 FDSN 規格輸出管線分隔的資料列，第一行是 `#` 開頭的欄位說明（客戶端會略過）。`level=station` 每列 8 欄（`Network|Station|Latitude|Longitude|Elevation|SiteName|StartTime|EndTime`），`level=channel` 每列 17 欄（多了 `Location|Channel|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate`）；時間是 `YYYY-MM-DDTHH:MM:SS.mmmm`（UTC，四位小數，結尾留空表示仍在運行）。QuakeNeko 這類客戶端會嚴格檢查欄位數，這兩種欄數不能任意增減。
 
+dataselect 同時接受 GET（單一窗）與 POST（bulk，body 為 `text/plain`，每行 `net sta loc cha starttime [endtime]`），回傳串接好的 miniSEED。QuakeNeko 抓波形就是用 POST bulk，所以只支援 GET 的服務在它裡面會抓不到資料。
+
 ```python
 from obspy.clients.fdsn import Client
 from obspy import UTCDateTime

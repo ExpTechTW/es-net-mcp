@@ -117,6 +117,23 @@ try {
   assert.equal((await get("/fdsnws/dataselect/1/query?nodata=999")).status, 400);
   assert.equal((await get("/fdsnws/nope/1/query")).status, 404);
   assert.equal((await get("/fdsnws/station/1/query", { method: "POST" })).status, 405);
+  // Bulk POST: one "net sta loc cha start [end]" line per window, which is how
+  // QuakeNeko asks for waveforms.
+  const stamp = (ms) => new Date(ms).toISOString().slice(0, 19);
+  const bulkBody = [
+    `ES 686D0 00 SNZ ${stamp(BASE)} ${stamp(BASE + 20000)}`,
+    `ES 686D0 00 SNN ${stamp(BASE + 10000)} ${stamp(BASE + 20000)}`,
+  ].join("\n");
+  const bulk = await get("/fdsnws/dataselect/1/query", { method: "POST", headers: { "content-type": "text/plain" }, body: bulkBody });
+  assert.equal(bulk.status, 200, "bulk POST is accepted");
+  assert.equal(bulk.headers.get("content-type"), "application/vnd.fdsn.mseed");
+  const bulkRecords = Buffer.from(await bulk.arrayBuffer());
+  assert.equal(bulkRecords.length % 4096, 0);
+  assert.ok(bulkRecords.length >= 12288, `one record per window and channel, got ${bulkRecords.length} bytes`);
+  assert.equal(bulkRecords.toString("ascii", 15, 18), "SNZ", "the first window comes first");
+  assert.equal((await get("/fdsnws/dataselect/1/query", { method: "POST", headers: { "content-type": "text/plain" }, body: "ES 686D0\n" })).status, 400, "a short bulk line is rejected");
+  assert.equal((await get("/fdsnws/dataselect/1/query", { method: "POST", headers: { "content-type": "text/plain" }, body: "" })).status, 400, "an empty bulk body is rejected");
+  assert.equal((await get("/fdsnws/dataselect/1/query", { method: "POST", headers: { "content-type": "text/plain" }, body: `ES 686D0 00 SNZ ${stamp(BASE + 3600000)} ${stamp(BASE + 3660000)}` })).status, 404, "bulk beyond the data is 404");
 
   // availability: xml, json and text all describe the same extents
   const av = await get("/fdsnws/availability/1/query?net=ES&sta=686D0&cha=SNZ");
@@ -137,7 +154,7 @@ try {
   assert.equal(index.status, 200);
   assert.match(await index.text(), /fdsnws\/dataselect\/1\/query/);
 
-  assert.equal(service.stats.dataselect, 7, "dataselect requests are counted");
+  assert.equal(service.stats.dataselect, 11, "GET and bulk POST dataselect requests are counted");
   assert.equal(service.stats.availability, 6, "version and wadl requests are counted per service");
   assert.equal(service.stats.station, 11, "station requests include the filtered, text and bounding box queries");
   console.log("OK fdsn tests");

@@ -210,7 +210,7 @@ export function createFdsnService({
   stationMeta, stationXml, frames, availability,
   maxFrames = 20000, log = () => {},
 } = {}) {
-  const stats = { requests: 0, station: 0, dataselect: 0, availability: 0, errors: 0, bytes: 0, lastPath: null, startedAt: null };
+  const stats = { requests: 0, station: 0, dataselect: 0, availability: 0, errors: 0, bytes: 0, lastPath: null, startedAt: null, recent: [] };
 
   async function handleStation(url, res) {
     const level = (pick(url.searchParams, "level") ?? "station").toLowerCase();
@@ -251,12 +251,23 @@ export function createFdsnService({
     const fromMs = parseTime(pick(url.searchParams, "starttime", "start"), coverage.fromMs);
     const toMs = parseTime(pick(url.searchParams, "endtime", "end"), coverage.toMs);
     if (fromMs == null || toMs == null) return noData();
+    const part = await dataselectOne({ net: network, sta: meta.station, loc: null, chas, fromMs, toMs, meta });
+    if (!part) return noData();
+    return send(res, 200, MEDIA.mseed, part.body, {
+      "content-disposition": `attachment; filename="${network}.${meta.station}.${part.records}records.mseed"`,
+    });
+  }
+
+  // One channel window, as used by the GET form and by every bulk line.
+  async function dataselectOne({ net, sta, loc, chas, fromMs, toMs, meta }) {
+    if (!matches([net], network) || !matches([sta], meta.station)) return null;
+    if (loc && !matches([loc], meta.location)) return null;
+    const wanted = meta.channels.filter((channel) => matches(chas, channel));
+    if (!wanted.length) return null;
     if (toMs <= fromMs) throw new HttpError(400, "endtime must be after starttime");
-
     const page = await frames({ fromMs, toMs, channels: wanted, limit: maxFrames });
-    if (!page.frames.length) return noData();
-    if (page.truncated) throw new HttpError(413, `request would exceed ${maxFrames} frames; narrow the time window`);
-
+    if (page.truncated) throw new HttpError(413, `request would exceed ${maxFrames} frames; narrow ${net}.${sta}.${loc ?? ""}.${(chas ?? []).join(",")}`);
+    if (!page.frames.length) return null;
     const chunks = [];
     const writer = createMseedWriter({
       sink: { write: (buf) => chunks.push(buf) },
@@ -267,7 +278,56 @@ export function createFdsnService({
     const summary = writer.close();
     const body = Buffer.concat(chunks);
     stats.bytes += body.length;
-    return send(res, 200, MEDIA.mseed, body, { "content-disposition": `attachment; filename="${network}.${meta.station}.${summary.records}records.mseed"` });
+    return { body, records: summary.records };
+  }
+
+  // fdsnws-dataselect also accepts bulk POST requests: one
+  // "net sta loc cha start [end]" line per channel window, body text/plain.
+  function parseBulkBody(body) {
+    const requests = [];
+    for (const raw of String(body).split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const field = line.split(/\s+/);
+      if (field.length < 5) throw new HttpError(400, `bulk line needs "net sta loc cha start [end]": ${line}`);
+      requests.push({ net: field[0], sta: field[1], loc: field[2] === "--" ? "" : field[2], cha: field[3], start: field[4], end: field[5] ?? null });
+    }
+    if (!requests.length) throw new HttpError(400, "empty bulk request");
+    return requests;
+  }
+
+  async function readBody(req, limitBytes = 1 << 20) {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > limitBytes) throw new HttpError(413, `request body larger than ${limitBytes} bytes`);
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  }
+
+  async function handleDataselectBulk(req, res) {
+    const meta = await stationMeta();
+    const nodata = (pick(new URL(req.url, "http://localhost").searchParams, "nodata") ?? "404").toLowerCase();
+    if (!["404", "204"].includes(nodata)) throw new HttpError(400, `invalid nodata: ${nodata}`);
+    const coverage = await availability({ fromMs: null, toMs: null, channels: meta.channels });
+    const requests = parseBulkBody(await readBody(req));
+    const bodies = [];
+    let records = 0;
+    for (const request of requests) {
+      const fromMs = parseTime(request.start, null);
+      const toMs = parseTime(request.end, null) ?? coverage.toMs;
+      if (fromMs == null) throw new HttpError(400, `bad start time: ${request.start}`);
+      const part = await dataselectOne({ net: request.net, sta: request.sta, loc: request.loc, chas: [request.cha], fromMs, toMs, meta });
+      if (part) { bodies.push(part.body); records += part.records; }
+    }
+    if (!bodies.length) {
+      return send(res, nodata === "204" ? 204 : 404, MEDIA.text, nodata === "204" ? "" : "no data available\n");
+    }
+    return send(res, 200, MEDIA.mseed, Buffer.concat(bodies), {
+      "content-disposition": `attachment; filename="${network}.${meta.station}.${records}records.mseed"`,
+    });
   }
 
   async function handleAvailability(url, res) {
@@ -302,7 +362,14 @@ export function createFdsnService({
       const url = new URL(req.url, "http://localhost");
       path = url.pathname;
       stats.lastPath = path;
-      if (req.method !== "GET") throw new HttpError(405, "only GET is supported");
+      // Clients send bulk dataselect requests with POST; everything else is GET.
+      if (req.method === "POST") {
+        if (path !== `/fdsnws/dataselect/${PATH_VERSION}/query`) {
+          throw new HttpError(405, "only GET is supported (POST is accepted for dataselect bulk queries)");
+        }
+      } else if (req.method !== "GET") {
+        throw new HttpError(405, "only GET is supported");
+      }
       if (path === "/" || path === "/fdsnws" || path === "/fdsnws/") {
         return send(res, 200, MEDIA.text, [
           "es-net-mcp FDSN web services",
@@ -330,11 +397,15 @@ export function createFdsnService({
         return send(res, 200, MEDIA.wadl, buildWadl(service, params));
       }
       if (service === "station") return await handleStation(url, res);
-      if (service === "dataselect") return await handleDataselect(url, res);
+      if (service === "dataselect") {
+        return req.method === "POST" ? await handleDataselectBulk(req, res) : await handleDataselect(url, res);
+      }
       return await handleAvailability(url, res);
     } catch (e) {
       stats.errors++;
       const status = e instanceof HttpError ? e.status : 500;
+      stats.recent.unshift({ at: Date.now(), status, path, message: e && e.message ? e.message : String(e) });
+      if (stats.recent.length > 10) stats.recent.length = 10;
       log(`[fdsn] ${status} ${path}: ${e && e.message ? e.message : e}`);
       return send(res, status, MEDIA.text, `Error ${status}: ${e && e.message ? e.message : e}\n`);
     }
