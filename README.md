@@ -320,6 +320,8 @@ CSV 欄位固定為 `tsIso, receivedAtIso, frameId, count, intensity, a, pga, rm
 
 三者都有 `/version` 與 `/application.wadl`（ObsPy 建立 `Client` 時會先讀 WADL）。查詢參數同時接受短名（`net`／`sta`／`loc`／`cha`／`starttime`／`endtime`）與長名（`network`／`station`／`location`／`channel`／`start`／`end`）；station 另接受 `minlatitude`／`maxlatitude`／`minlongitude`／`maxlongitude` 與 `level`、`format`，availability 支援 `format=xml|json|text`。參數錯誤回 `400`、查無資料回 `404`（`nodata=204` 改回空內容）、申請超過 20,000 幀回 `413`。
 
+`format=text` 依 FDSN 規格輸出管線分隔的資料列，第一行是 `#` 開頭的欄位說明（客戶端會略過）。`level=station` 每列 8 欄（`Network|Station|Latitude|Longitude|Elevation|SiteName|StartTime|EndTime`），`level=channel` 每列 17 欄（多了 `Location|Channel|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate`）；時間是 `YYYY-MM-DDTHH:MM:SS.mmmm`（UTC，四位小數，結尾留空表示仍在運行）。QuakeNeko 這類客戶端會嚴格檢查欄位數，這兩種欄數不能任意增減。
+
 ```python
 from obspy.clients.fdsn import Client
 from obspy import UTCDateTime

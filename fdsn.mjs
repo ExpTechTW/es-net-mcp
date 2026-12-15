@@ -16,6 +16,7 @@
 // the retention window rather than the live stream.
 import http from "node:http";
 import { createMseedWriter } from "./mseed.mjs";
+import { CHANNEL_ORIENTATION } from "./stationxml.mjs";
 
 export const FDSN_VERSIONS = { station: "1.1", dataselect: "1.1", availability: "1.1" };
 // The URL carries the major version only; /version reports the full one.
@@ -82,6 +83,38 @@ function withinBounds(params, latitude, longitude) {
 }
 
 const iso = (ms) => new Date(ms).toISOString().replace(/\.(\d{3})Z$/, ".$1000000Z");
+
+// Text-format times are UTC without a zone suffix and with four decimals.
+function fdsnTextTime(ms) {
+  const iso = new Date(Number.isFinite(ms) ? ms : Date.now()).toISOString();
+  return `${iso.slice(0, 19)}.${iso.slice(20, 23)}0`;
+}
+
+// FDSN station text format: pipe separated rows behind an optional "#" header.
+// Clients such as QuakeNeko accept exactly 8 columns at station level and 17 at
+// channel level, so the layout matters more than it looks.
+function buildStationText({ net, meta, level }) {
+  const start = fdsnTextTime(meta.startMs);
+  const lat = meta.latitude, lon = meta.longitude, elev = 0.0;
+  const site = meta.siteName || `ExpTech ES-Pro ${meta.station}`;
+  if (level === "network") {
+    return ["#Network | Description | StartTime | EndTime",
+      `${net}|ExpTech ES series|${start}|`].join("\n") + "\n";
+  }
+  if (level !== "channel" && level !== "response") {
+    return ["#Network | Station | Latitude | Longitude | Elevation | SiteName | StartTime | EndTime",
+      `${net}|${meta.station}|${lat}|${lon}|${elev}|${site}|${start}|`].join("\n") + "\n";
+  }
+  const lines = ["#Network | Station | Location | Channel | Latitude | Longitude | Elevation | Depth | Azimuth | Dip "
+    + "| SensorDescription | Scale | ScaleFreq | ScaleUnits | SampleRate | StartTime | EndTime"];
+  for (const channel of meta.channels) {
+    const { azimuth, dip } = CHANNEL_ORIENTATION[channel] ?? { azimuth: 0, dip: 0 };
+    lines.push([net, meta.station, meta.location, channel, lat, lon, elev, 0.0, azimuth, dip,
+      "ExpTech ES-Pro accelerometer", meta.sensitivity ?? 100000, 1.0, "M/S**2",
+      meta.sampleRate, start, ""].join("|"));
+  }
+  return lines.join("\n") + "\n";
+}
 
 function buildAvailabilityXml({ net, meta, channels, spans, fromMs, toMs, merge }) {
   const lines = [
@@ -194,8 +227,7 @@ export function createFdsnService({
     }
     if (!withinBounds(url.searchParams, meta.latitude, meta.longitude)) throw new HttpError(404, "no matched stations");
     if (format === "text") {
-      const lines = [`${network}|${meta.station}|${meta.location}|${meta.channels.join(",")}|${meta.latitude}|${meta.longitude}|${meta.sampleRate}`];
-      return send(res, 200, MEDIA.text, lines.join("\n") + "\n");
+      return send(res, 200, MEDIA.text, buildStationText({ net: network, meta, level }));
     }
     if (format !== "xml") throw new HttpError(400, `invalid format: ${format}`);
     return send(res, 200, MEDIA.xml, await stationXml(level));

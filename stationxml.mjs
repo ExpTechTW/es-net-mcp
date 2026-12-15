@@ -13,6 +13,8 @@ import { stationFromDeviceId } from "./mseed.mjs";
 
 export const STATION_TABLE_URL = "https://static.core.exptech.dev/resource/station";
 export const DEFAULT_CHANNELS = ["SNZ", "SNN", "SNE"];
+// Azimuth/dip describe how each axis is mounted; SNZ points down.
+export const CHANNEL_ORIENTATION = { SNZ: { azimuth: 0, dip: -90 }, SNN: { azimuth: 0, dip: 0 }, SNE: { azimuth: 90, dip: 0 } };
 
 // The table is small (a few kB) and rarely changes; a short cache keeps tool
 // calls from re-downloading it on every request.
@@ -88,7 +90,6 @@ export function buildStationXml({
     SNZ: "Vertical (device Z axis)", SNN: "North-south (device Y axis)", SNE: "East-west (device X axis)",
   };
   // How each axis is mounted: Z points down, N north, E east.
-  const orientation = { SNZ: { azimuth: 0, dip: -90 }, SNN: { azimuth: 0, dip: 0 }, SNE: { azimuth: 90, dip: 0 } };
   const lines = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">',
@@ -113,7 +114,7 @@ export function buildStationXml({
   }
   if (host) lines.push(`      <Comment><Value>${esc(host)}</Value></Comment>`);
   for (const channel of channels) {
-    const { azimuth, dip } = orientation[channel] ?? { azimuth: 0, dip: 0 };
+    const { azimuth, dip } = CHANNEL_ORIENTATION[channel] ?? { azimuth: 0, dip: 0 };
     lines.push(
       `      <Channel code="${esc(channel)}" locationCode="${esc(location)}" startDate="${start}">`,
       `        <Latitude unit="DEGREES">${latitude}</Latitude>`,

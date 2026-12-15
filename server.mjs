@@ -271,10 +271,18 @@ async function fdsnStationContext({ maxAgeMs = 60000 } = {}) {
   }
   let host = null;
   try { host = new URL(state.activeUrl || DEVICE_URLS[0]).hostname; } catch { host = null; }
+  // The station epoch starts where the stored history starts, so the text and
+  // XML views agree on when this station's data begins.
+  const firstFrameAt = store.enabled ? store.stats().firstFrameAt : null;
+  const startMs = firstFrameAt ? Date.parse(firstFrameAt) : Date.now();
   const value = {
     deviceId, station, tableRow, latitude, longitude, host,
     network: FDSN_NETWORK, location: "00", channels: DEFAULT_CHANNELS,
     sampleRate: state.info?.sampleHz > 0 ? state.info.sampleHz : 50,
+    siteName: `ExpTech ES-Pro ${deviceId ?? station}`,
+    sensitivity: 100000,
+    startMs,
+    startDate: new Date(startMs).toISOString().replace(/\.(\d{3})Z$/, ".$1000000Z"),
   };
   fdsnContext = { at: Date.now(), value };
   return value;

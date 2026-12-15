@@ -28,6 +28,7 @@ const meta = {
   deviceId: "12686D0", station: "686D0", network: "ES", location: "00",
   channels: ["SNZ", "SNN", "SNE"], sampleRate: 50, latitude: 24.9993, longitude: 121.5087,
   tableRow: { id: "12686D0", loc_code: "3" }, host: "192.0.2.7",
+  siteName: "ExpTech ES-Pro 12686D0", sensitivity: 100000, startMs: BASE,
 };
 const frames = async ({ fromMs, toMs, limit }) => {
   const rows = store.query({ fromMs, toMs, order: "asc", includeWaveform: true, limit: 1000 });
@@ -70,8 +71,27 @@ try {
   assert.match(xml, /<Channel code="SNZ"/);
   assert.equal((await get("/fdsnws/station/1/query?sta=NOPE")).status, 404, "unknown station is 404");
   assert.equal((await get("/fdsnws/station/1/query?level=bogus")).status, 400, "bad level is 400");
-  const text = await get("/fdsnws/station/1/query?format=text");
-  assert.match(await text.text(), /ES\|686D0\|00\|SNZ,SNN,SNE/);
+  // Text format must follow the FDSN column layout: QuakeNeko reads 8 columns at
+  // station level and 17 at channel level, and rejects any other count.
+  const stationText = (await (await get("/fdsnws/station/1/query?format=text&level=station")).text()).trim().split("\n");
+  assert.match(stationText[0], /^#Network \| Station \| Latitude/);
+  assert.equal(stationText.length, 2, "header plus one station row");
+  assert.equal(stationText[1].split("|").length, 8, "station level rows carry 8 columns");
+  assert.equal(stationText[1].split("|")[1], "686D0");
+  assert.equal(stationText[1].split("|")[6], "2026-01-02T00:00:00.0000", "times have four decimals");
+  const channelText = (await (await get("/fdsnws/station/1/query?format=text&level=channel")).text()).trim().split("\n");
+  assert.match(channelText[0], /^#Network \| Station \| Location \| Channel \|/);
+  assert.equal(channelText.length, 4, "header plus three channel rows");
+  for (const row of channelText.slice(1)) {
+    const field = row.split("|");
+    assert.equal(field.length, 17, `channel rows carry 17 columns, got ${field.length}`);
+    assert.equal(field[0], "ES");
+    assert.equal(field[2], "00");
+    assert.equal(field[13], "M/S**2");
+    assert.equal(field[14], "50");
+  }
+  assert.deepEqual(channelText.slice(1).map((row) => row.split("|")[3]), ["SNZ", "SNN", "SNE"]);
+  assert.equal(channelText.slice(1).map((row) => row.split("|")[9]).join(","), "-90,0,0", "dip per axis");
   // Long parameter names and the bounding box behave like the short ones.
   assert.equal((await get("/fdsnws/station/1/query?network=ES&station=686D0")).status, 200);
   assert.equal((await get("/fdsnws/station/1/query?minlatitude=24&maxlatitude=25&minlongitude=121&maxlongitude=122")).status, 200);
@@ -119,7 +139,7 @@ try {
 
   assert.equal(service.stats.dataselect, 7, "dataselect requests are counted");
   assert.equal(service.stats.availability, 6, "version and wadl requests are counted per service");
-  assert.equal(service.stats.station, 10, "station requests include the filtered, text and bounding box queries");
+  assert.equal(service.stats.station, 11, "station requests include the filtered, text and bounding box queries");
   console.log("OK fdsn tests");
 } finally {
   await service.stop();
