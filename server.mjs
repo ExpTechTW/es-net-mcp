@@ -293,30 +293,49 @@ async function fdsnStationContext({ maxAgeMs = 60000 } = {}) {
   return value;
 }
 
+let availabilityCache = { key: null, at: 0, value: null };
+
 async function fdsnAvailability({ fromMs, toMs }) {
   if (!store.enabled) throw new Error("local database disabled");
   const stats = store.stats();
   const coverFrom = fromMs ?? (stats.firstFrameAt ? Date.parse(stats.firstFrameAt) : null);
   const coverTo = toMs ?? (stats.lastFrameAt ? Date.parse(stats.lastFrameAt) : null);
   if (coverFrom == null || coverTo == null) return { spans: [], fromMs: Date.now() - 60000, toMs: Date.now() };
+  // A live stream moves coverTo every few hundred ms, so the default range is
+  // cached in buckets: dataselect repeats the same scan until a page is gone.
+  const cacheKey = fromMs == null && toMs == null
+    ? `default:${Math.floor(Date.now() / 5000)}`
+    : `${coverFrom}:${coverTo}`;
+  if (availabilityCache.key === cacheKey && Date.now() - availabilityCache.at < 6000) return availabilityCache.value;
   const meta = await fdsnStationContext();
   const frameMs = 1000 / meta.sampleRate;
   const spans = [];
   let open = null;
+  let cursor = null;
   const pageSize = 5000;
-  for (let offset = 0; offset < 500000; offset += pageSize) {
-    const rows = store.query({ fromMs: coverFrom, toMs: coverTo + 1, order: "asc", limit: pageSize, offset });
+  for (;;) {
+    const rows = store.scanExtents({ fromMs: coverFrom, toMs: coverTo + 1, after: cursor, limit: pageSize });
     for (const row of rows) {
-      const start = row.receivedAt;
-      const end = start + (row.count || 0) * frameMs;
+      // The page starts at the cursor timestamp, so the boundary millisecond can
+      // repeat rows the previous page already counted.
+      if (cursor && row.recv_at === cursor.recvAt && row.id <= cursor.id) continue;
+      const start = row.recv_at;
+      const end = start + (row.n || 0) * frameMs;
       if (open == null) open = { startMs: start, endMs: end };
       else if (start - open.endMs > FDSN_GAP_MS) { spans.push(open); open = { startMs: start, endMs: end }; }
       else open.endMs = end;
     }
     if (rows.length < pageSize) break;
+    const last = rows[rows.length - 1];
+    cursor = { recvAt: last.recv_at, id: last.id };
+    // node:sqlite is synchronous; yield between pages so HTTP, MCP and the
+    // frame receiver are not starved by one long scan.
+    await new Promise((resolve) => setImmediate(resolve));
   }
   if (open) spans.push(open);
-  return { spans, fromMs: coverFrom, toMs: coverTo };
+  const value = { spans, fromMs: coverFrom, toMs: coverTo };
+  availabilityCache = { key: cacheKey, at: Date.now(), value };
+  return value;
 }
 
 async function fdsnFrames({ fromMs, toMs, limit }) {

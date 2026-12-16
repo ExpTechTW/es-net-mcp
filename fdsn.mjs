@@ -276,6 +276,9 @@ export function createFdsnService({
       if (page.frames.length < pageSize) break;
       if (seen >= maxFrames) throw new HttpError(413, `window exceeds ${maxFrames} frames; narrow ${wanted.join("/")}`);
       from = page.frames.at(-1).receivedAt + 1;
+      // Encoding a 2000-frame page is CPU work on the same event loop the frame
+      // receiver uses; yield so a long export never starves the live stream.
+      await new Promise((resolve) => setImmediate(resolve));
     }
     return writer.close();
   }
@@ -312,9 +315,15 @@ export function createFdsnService({
     const meta = await stationMeta();
     const nodata = (pick(url.searchParams, "nodata") ?? "404").toLowerCase();
     if (!["404", "204"].includes(nodata)) throw new HttpError(400, `invalid nodata: ${nodata}`);
-    const coverage = await availability({ fromMs: null, toMs: null, channels: meta.channels });
-    const fromMs = parseTime(pick(url.searchParams, "starttime", "start"), coverage.fromMs);
-    const toMs = parseTime(pick(url.searchParams, "endtime", "end"), coverage.toMs);
+    let fromMs = parseTime(pick(url.searchParams, "starttime", "start"), null);
+    let toMs = parseTime(pick(url.searchParams, "endtime", "end"), null);
+    // Only ask the store for its coverage when a bound is missing: that scan
+    // covers the whole history and is the most expensive query this service runs.
+    if (fromMs == null || toMs == null) {
+      const coverage = await availability({ fromMs: null, toMs: null, channels: meta.channels });
+      if (fromMs == null) fromMs = coverage.fromMs;
+      if (toMs == null) toMs = coverage.toMs;
+    }
     if (fromMs == null || toMs == null) {
       return send(res, nodata === "204" ? 204 : 404, MEDIA.text, nodata === "204" ? "" : "no data available\n");
     }
@@ -357,12 +366,16 @@ export function createFdsnService({
     const meta = await stationMeta();
     const nodata = (pick(new URL(req.url, "http://localhost").searchParams, "nodata") ?? "404").toLowerCase();
     if (!["404", "204"].includes(nodata)) throw new HttpError(400, `invalid nodata: ${nodata}`);
-    const coverage = await availability({ fromMs: null, toMs: null, channels: meta.channels });
-    const requests = parseBulkBody(await readBody(req)).map((line) => ({
+    const parsed = parseBulkBody(await readBody(req)).map((line) => ({
       net: line.net, sta: line.sta, loc: line.loc, chas: [line.cha],
       fromMs: parseTime(line.start, null),
-      toMs: parseTime(line.end, null) ?? coverage.toMs,
+      toMs: parseTime(line.end, null),
     }));
+    let coverage = null;
+    if (parsed.some((line) => line.toMs == null)) {
+      coverage = await availability({ fromMs: null, toMs: null, channels: meta.channels });
+    }
+    const requests = parsed.map((line) => (line.toMs == null ? { ...line, toMs: coverage.toMs } : line));
     const bad = requests.find((request) => !Number.isFinite(request.fromMs));
     if (bad) throw new HttpError(400, `bad start time in ${bad.net}.${bad.sta}.${bad.loc}.${bad.chas.join(",")}`);
     return streamDataselect(requests, res, { nodata, meta });

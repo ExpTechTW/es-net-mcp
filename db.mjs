@@ -388,6 +388,19 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       return rows.map((r) => mapFrame(r, includeWaveform));
     };
 
+    // Availability scan without OFFSET: the cursor is the last (recv_at, id) the
+    // caller consumed, so every page starts with an index seek on ix_frames_recv
+    // instead of re-walking the preceding history. LIMIT/OFFSET is O(n^2) here:
+    // on a ~370k-row history it held the event loop for ~13 s per call.
+    // Returns the three raw columns the span builder needs (no waveform, no mapFrame).
+    const scanExtents = ({ fromMs, toMs, after = null, limit = 5000 }) => {
+      flush();
+      const lim = Math.min(Math.max(Number(limit) || 5000, 1), 5000);
+      return db.prepare(`SELECT id, recv_at, n FROM frames
+        WHERE recv_at >= ? AND recv_at <= ? ORDER BY recv_at, id LIMIT ?`)
+        .all(after == null ? fromMs : after.recvAt, toMs, lim);
+    };
+
     // Preserve every point and peak without loading the waveform BLOBs.
     const trendPoints = ({ fromMs, toMs }) => {
       flush();
@@ -704,7 +717,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     return {
       enabled: true, path: file, engine: "sqlite (node:sqlite)",
       identity: !!identity,
-      insertFrame, insertStatus, insertIdentity, latestIdentity, flush, query, stats, prune, trendPoints,
+      insertFrame, insertStatus, insertIdentity, latestIdentity, flush, query, scanExtents, stats, prune, trendPoints,
       insertEvents, listEvents, getEvent, replayEvent,
       pruneEvents,
       export: options => { flush(); return exportRows(db, { ...options, identity }); }, runAnalysis, close,
