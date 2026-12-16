@@ -248,11 +248,14 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_noise_hourly_profile` | 跨日的晝夜背景分布：以當地時刻 0–23 時分組的幀數、PGA 分位數與強度，指出最安靜與最吵的時段 |
 | `get_signal_quality_timeline` | 把區間切成等長視窗逐一檢查品質，回報每個視窗的旗標、各旗標出現次數與第一次告警的位置 |
 | `get_spectral_trend` | 頻率成分隨時間的變化：每個視窗的主頻、頻譜重心與頻帶占比，以及重心每小時漂移多少 |
+| `get_noise_spectrum_pdf` | 各頻帶背景噪音的分布：每頻帶的 p50／p90／p99／max 與 P99 相對中位數的展寬，區分「一直很吵」與「偶爾才吵」 |
+| `get_data_presence_map` | 等寬時段的資料存在圖：每段幀數對預期幀數的百分比、帶波形比例與空段，另附最長連續空段 |
+| `get_event_similarity` | 已存事件的頻譜形狀比對：逐事件頻帶占比、兩兩餘弦相似度，以及相似度門檻下自動分出的群組 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-以上 23 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+以上 26 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
 
@@ -290,6 +293,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 這附近幾點最安靜、幾點最吵 | `get_noise_hourly_profile` | `{"days":14}` |
 | 感測器是什麼時候開始飄的 | `get_signal_quality_timeline` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","windows":24}` |
 | 背景的主頻這幾天有沒有改變 | `get_spectral_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","windows":48}` |
+| 哪個頻帶平常就吵、哪個偶爾才吵 | `get_noise_spectrum_pdf` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","windows":48}` |
+| 昨天哪幾個時段真的沒有資料 | `get_data_presence_map` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":96}` |
+| 已存的事件裡有哪幾筆長得很像 | `get_event_similarity` | `{"limit":20,"minSimilarity":0.85}` |
 | 產生 SeedLink 客戶端要的測站中繼資料 | `export_stationxml` | `{"path":"G:/tmp/ES.686D0.xml"}` |
 
 **時間與估計值**
@@ -409,6 +415,14 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 `get_signal_quality_timeline` 把 `from`／`to` 切成 `windows`（預設 24，最多 96）個等長視窗，逐窗讀取波形並套用與 `get_signal_quality` 相同的判定，回報每個視窗的 `level`、`warnings`、三軸 `flags`／`rms`／`clippedPct`／`driftPerHour`／`trendAgreement`，以及整段的 `flagCounts`（每個旗標出現幾個視窗）、`firstWarning`（第一次出現旗標的視窗）與 `analysed`。視窗內沒有波形（被保留期清掉或裝置離線）時該視窗標記 `missing`，全部都沒有波形時回報 `no_waveform`。成本與 `windows` 成正比，每個視窗各讀一次波形，所以長區間請減少視窗數。
 
 `get_spectral_trend` 用同樣的切窗方式，對每個視窗做一次 FFT（`axis` 預設 `vector`，即三軸頻譜相加），回報主頻 `peakFrequencyHz`、頻譜重心 `centroidHz`（能量加權的平均頻率）、總能量與固定頻帶占比，並彙總 `centroid`（第一／最後視窗、整段變化量與每小時變化量）、`averageBandShares` 與 `dominantBand`。重心上升通常代表高頻成分變多（機械、風、人為活動），下降則相反；掉幀或取樣率變動會讓頻率軸位移，判讀前先看 `sampleRateHz`。樣本少於 8 個的視窗不做 FFT。
+
+**噪音分布與資料完整性**
+
+`get_noise_spectrum_pdf` 把區間切成 `windows`（預設 48，最多 192）個等長視窗，每個視窗算一次三軸頻譜，然後對固定頻帶 `0.1–1`、`1–5`、`5–10`、`10–25` Hz 各取一個**絕對能量**，逐頻帶回報 `mean`／`p50`／`p90`／`p99`／`max` 與 `spreadP99P50`（P99 相對中位數的倍數）。中位數高的頻帶是平常就在吵的（例如持續的機械或風扇），中位數低但展寬大的頻帶則是偶爾才被激發——這兩種在只看平均值的 `get_spectrum` 裡長得一樣。與 `get_spectrum` 的差別是它回報的是單一時窗的 PSD 形狀，這裡回報的是整個區間內每個頻帶的分布。
+
+`get_data_presence_map` 把區間等分成 `buckets`（預設 60，最多 2,000）段，逐段給 `frames`（所有落庫的列）、`valid`（有效幀）、`waveform`（帶波形的列）、`samples`，以及 `framesPct`（對 `bucketMs / frameMs` 的預期幀數取百分比，最高 100%）與 `waveformPct`（帶波形的列占該段幀數的比例）。`summary` 給空段數、空段百分比與最長連續空段（`longestEmptyBuckets`／`longestEmptyMs`／`longestEmptyFrom`）。沒資料的段標記 `empty`，空段超過一成回報 `many_empty_buckets`，全部皆空則回報 `no_frames` 且 `level: unknown`。與 `check_data_quality` 的分工：那支統計整段的缺口與覆蓋率總量，這支給的是可以畫成熱圖、能直接指認「哪一段真的沒有資料」的逐段結果。
+
+`get_event_similarity` 讀 `events` 表裡最近 `limit`（預設 10，最多 20）筆已存事件，對每筆取它幀列範圍內最多 200 幀的波形，算三軸合成頻譜後重採樣成 `bins`（預設 8）個等寬頻帶並正規化成占比，再兩兩算餘弦相似度。相似度大於等於 `minSimilarity`（預設 0.9）的配對列在 `pairs`，並用連通分量分成 `groups`（A 像 B、B 像 C 時三筆同組，即使 A 與 C 低於門檻），其餘列在 `ungrouped`。每筆事件另附 `centroidHz`、`peakFrequencyHz`、`totalEnergy` 與 `sampleRateHz`（由幀數與時間跨度推得）。事件表不存在、沒有事件或只有一筆可用波形時不會報錯，改回報 `no_events_table`／`no_events`／`too_few_events` 並讓 `level` 為 `unknown`。**相似只代表頻譜形狀接近，不代表同一來源**：單站無法定位，形狀相似也可能是同一類環境噪音。
 
 ## 本地微型資料庫（SQLite）
 

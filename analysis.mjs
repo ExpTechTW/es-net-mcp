@@ -126,6 +126,21 @@ export const ANALYSIS_TOOLS = [
     windows: integer(2, 96, 24, 'Number of equal windows the range is split into; each window runs its own FFT.'),
     axis: { type: 'string', enum: ['vector', 'x', 'y', 'z'], default: 'vector', description: 'vector sums the three axis spectra.' },
   }),
+  tool('get_noise_spectrum_pdf', 'Distribution of the background level per frequency band: for each band the p50/p90/p99 and the spread across the range, so a band that is occasionally loud stands out from one that is always loud.', {
+    ...range, ...cadence,
+    windows: integer(2, 192, 48, 'Number of equal windows averaged; each window contributes one value per band.'),
+    axis: { type: 'string', enum: ['vector', 'x', 'y', 'z'], default: 'vector', description: 'vector sums the three axis spectra.' },
+  }),
+  tool('get_data_presence_map', 'Chart-ready presence map: the range is split into equal buckets and each bucket reports how many frames it holds against the expected count, how many carry waveform, and which buckets are empty.', {
+    ...range, ...cadence,
+    buckets: integer(2, 2000, 60, 'Number of equal buckets the range is split into.'),
+  }),
+  tool('get_event_similarity', 'Compare stored event candidates with each other by spectral shape: per-event band shares, pairwise cosine similarity and groups of events that look alike.', {
+    ...range, ...cadence,
+    limit: integer(2, 20, 10, 'How many of the most recent stored events to compare.'),
+    bins: integer(4, 32, 8, 'Number of equal frequency bands used for the comparison.'),
+    minSimilarity: { type: 'number', exclusiveMinimum: 0, default: 0.9, description: 'Cosine similarity at or above which two events count as alike.' },
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -1263,6 +1278,283 @@ function spectralTrend(db, o) {
   };
 }
 
+// Nearest-rank percentile of an ascending array; the analysis tools all use the
+// same definition so a P95 means the same thing everywhere.
+function nearestRank(sorted, q) {
+  if (!sorted.length) return null;
+  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))];
+}
+
+// Absolute energy per band for one spectrum, unlike bandShares which normalises.
+function bandEnergiesOf(full) {
+  const energies = BANDS.map(() => 0);
+  for (let k = 0; k < full.psd.length; k++) {
+    const f = k * full.df, e = full.psd[k] * full.df;
+    for (let i = 0; i < BANDS.length; i++) if (f >= BANDS[i][0] && f < BANDS[i][1]) energies[i] += e;
+  }
+  const bands = {};
+  BANDS.forEach(([lo, hi], i) => { bands[`${lo}-${hi}Hz`] = +energies[i].toPrecision(6); });
+  return bands;
+}
+
+function noiseSpectrumPdf(db, o) {
+  const { stepMs, spans } = windowSpans(o, o.windows);
+  const samples = {};
+  let analysed = 0;
+  let fs = null;
+  for (const span of spans) {
+    const w = readWaveform(db, { ...o, from: span.from, to: span.to, windowMs: span.to - span.from });
+    if (!w.frames || w.x.length < 8) continue;
+    const axes = o.axis === 'vector' ? ['x', 'y', 'z'] : [o.axis];
+    let full = null;
+    for (const a of axes) {
+      const s = powerSpectrum(w[a], w.sampleRateHz);
+      if (!full) full = { psd: s.psd, df: s.df };
+      else for (let k = 0; k < full.psd.length; k++) full.psd[k] += s.psd[k];
+    }
+    fs ??= w.sampleRateHz;
+    analysed++;
+    for (const [name, energy] of Object.entries(bandEnergiesOf(full))) (samples[name] ??= []).push(energy);
+  }
+  const bands = [];
+  for (const [name, values] of Object.entries(samples)) {
+    values.sort((a, b) => a - b);
+    const mean = values.reduce((s, v) => s + v, 0) / values.length;
+    const p50 = nearestRank(values, 0.5), p90 = nearestRank(values, 0.9), p99 = nearestRank(values, 0.99);
+    bands.push({
+      band: name,
+      samples: values.length,
+      mean: +mean.toPrecision(6),
+      p50, p90, p99, max: values[values.length - 1],
+      // How far above its own typical level a band reaches: a band that only
+      // occasionally wakes up has a large ratio even when its median is low.
+      spreadP99P50: p50 > 0 ? +(p99 / p50).toFixed(3) : null,
+    });
+  }
+  const warnings = [];
+  if (!analysed) warnings.push('no_waveform');
+  else if (analysed < 2) warnings.push('too_few_windows');
+  if (analysed && analysed < spans.length) warnings.push('windows_without_waveform');
+  return {
+    from: iso(o.from), to: iso(o.to), windows: o.windows, stepMs, axis: o.axis, analysed,
+    sampleRateHz: fs == null ? null : +fs.toPrecision(6),
+    bands,
+    level: !analysed ? 'unknown' : 'ok', warnings,
+  };
+}
+
+function dataPresenceMap(db, o) {
+  const bucketMs = Math.max(1, Math.round((o.to - o.from) / o.buckets));
+  const expected = Math.max(1, bucketMs / o.frameMs);
+  const rows = db.prepare(`SELECT CAST((recv_at - ?) / ? AS INTEGER) AS bucket,
+      COUNT(*) AS frames,
+      SUM(CASE WHEN ${valid} THEN 1 ELSE 0 END) AS valid,
+      SUM(CASE WHEN wav IS NOT NULL AND n > 0 THEN 1 ELSE 0 END) AS waveform,
+      COALESCE(SUM(n), 0) AS samples
+    FROM frames WHERE ${windowSql} GROUP BY bucket ORDER BY bucket`)
+    .all(o.from, bucketMs, o.from, o.to);
+  const byBucket = new Map(rows.map(r => [r.bucket, r]));
+  const buckets = [];
+  let empty = 0;
+  let longestEmpty = 0, longestEmptyFrom = null, run = 0, runStart = null;
+  for (let i = 0; i < o.buckets; i++) {
+    const from = o.from + i * bucketMs;
+    const r = byBucket.get(i);
+    const frames = r ? r.frames : 0;
+    const entry = {
+      from: iso(from),
+      frames,
+      valid: r ? r.valid : 0,
+      waveform: r ? r.waveform : 0,
+      samples: r ? r.samples : 0,
+      framesPct: +(Math.min(1, frames / expected) * 100).toFixed(1),
+      waveformPct: frames ? +((r.waveform / frames) * 100).toFixed(1) : 0,
+      empty: frames === 0,
+    };
+    if (entry.empty) {
+      if (run === 0) runStart = entry.from;
+      empty++;
+      run++;
+      if (run > longestEmpty) { longestEmpty = run; longestEmptyFrom = runStart; }
+    } else {
+      run = 0;
+      runStart = null;
+    }
+    buckets.push(entry);
+  }
+  const emptyPct = +(100 * empty / o.buckets).toFixed(1);
+  const warnings = [];
+  if (empty === o.buckets) warnings.push('no_frames');
+  else if (emptyPct > 10) warnings.push('many_empty_buckets');
+  return {
+    from: iso(o.from), to: iso(o.to), bucketCount: o.buckets, bucketMs, expectedFrames: +expected.toFixed(2),
+    frames: rows.reduce((s, r) => s + r.frames, 0),
+    summary: {
+      buckets: o.buckets, emptyBuckets: empty, emptyPct,
+      longestEmptyBuckets: longestEmpty,
+      longestEmptyMs: longestEmpty * bucketMs,
+      longestEmptyFrom,
+    },
+    level: empty === o.buckets ? 'unknown' : emptyPct > 10 ? 'warning' : 'ok',
+    warnings, buckets,
+  };
+}
+
+// Event rows: the worker sees the same SQLite file as the store, so the table is
+// read directly instead of routing the request back through the main thread.
+function storedEvents(db, limit) {
+  try {
+    const rows = db.prepare(`SELECT id, start_at AS startAt, end_at AS endAt, first_row_id AS firstRowId,
+        last_row_id AS lastRowId, triggered_frames AS triggeredFrames, max_pga AS maxPga, peak_at AS peakAt
+      FROM events ORDER BY start_at DESC, id DESC LIMIT ?`).all(limit);
+    // Row values may be null or stored as text depending on how the event was
+    // written, so normalise before any of them reach a date constructor.
+    const num = v => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
+    return rows.map(r => ({ ...r, startAt: num(r.startAt), endAt: num(r.endAt), peakAt: num(r.peakAt) }));
+  } catch {
+    return null;
+  }
+}
+
+// Three-axis summed spectrum of one stored event, with the sample rate derived
+// from the rows themselves because the database does not store it.
+function eventSpectrum(db, event, frameMs) {
+  const rows = db.prepare(`SELECT recv_at, n, wav FROM frames
+    WHERE id BETWEEN ? AND ? AND wav IS NOT NULL AND n > 0 ORDER BY id LIMIT 200`)
+    .all(event.firstRowId, event.lastRowId);
+  const x = [], y = [], z = [];
+  let first = null, last = null;
+  for (const r of rows) {
+    const buf = Buffer.from(r.wav);
+    if (buf.length < r.n * 12) continue;
+    if (first == null) first = r.recv_at;
+    last = r.recv_at;
+    for (let i = 0; i < r.n; i++) {
+      x.push(buf.readFloatLE(i * 12));
+      y.push(buf.readFloatLE(i * 12 + 4));
+      z.push(buf.readFloatLE(i * 12 + 8));
+    }
+  }
+  if (x.length < 8) return null;
+  const fs = x.length * 1000 / Math.max(frameMs, last - first + frameMs);
+  let full = null;
+  for (const signal of [x, y, z]) {
+    const s = powerSpectrum(signal, fs);
+    if (!full) full = { psd: s.psd, df: s.df };
+    else for (let k = 0; k < full.psd.length; k++) full.psd[k] += s.psd[k];
+  }
+  let energy = 0, weighted = 0, peak = -1, peakFrequencyHz = 0;
+  for (let k = 1; k < full.psd.length; k++) {
+    const p = full.psd[k];
+    energy += p;
+    weighted += p * k * full.df;
+    if (p > peak) { peak = p; peakFrequencyHz = k * full.df; }
+  }
+  return { psd: full.psd, df: full.df, fs, samples: x.length,
+    centroidHz: energy ? weighted / energy : null, peakFrequencyHz };
+}
+
+// Equal-width bands up to hiHz, normalised so two events can be compared by shape
+// regardless of how loud each one was.
+function rebinShares(full, bins, hiHz) {
+  const sums = new Array(bins).fill(0);
+  let total = 0;
+  for (let k = 1; k < full.psd.length; k++) {
+    const f = k * full.df;
+    if (f >= hiHz) break;
+    const b = Math.min(bins - 1, Math.floor((f / hiHz) * bins));
+    const e = full.psd[k] * full.df;
+    sums[b] += e;
+    total += e;
+  }
+  return { bands: sums.map(v => total ? +(v / total).toFixed(4) : 0), totalEnergy: +total.toPrecision(6) };
+}
+
+function cosine(a, b) {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return na && nb ? dot / Math.sqrt(na * nb) : null;
+}
+
+function eventSimilarity(db, o) {
+  const rows = storedEvents(db, o.limit);
+  const empty = { limit: o.limit, bins: o.bins, minSimilarity: o.minSimilarity,
+    events: [], pairs: [], groups: [], ungrouped: [], level: 'unknown' };
+  if (!rows) return { ...empty, warnings: ['no_events_table'] };
+  const spectra = [];
+  for (const r of rows) {
+    const s = eventSpectrum(db, r, o.frameMs);
+    if (s) spectra.push({ event: r, spectrum: s });
+  }
+  if (spectra.length < 2) {
+    return { ...empty, eventCount: rows.length, analysed: spectra.length,
+      warnings: [rows.length ? 'too_few_events' : 'no_events'] };
+  }
+  // Both events must be compared on the same frequency axis, so use the lowest
+  // Nyquist among them and the same band count for every event.
+  const hiHz = Math.min(25, Math.min(...spectra.map(s => s.spectrum.fs / 2)));
+  const events = spectra.map(({ event, spectrum }) => {
+    const { bands, totalEnergy } = rebinShares(spectrum, o.bins, hiHz);
+    return {
+      eventId: event.id,
+      startAt: iso(event.startAt),
+      durationMs: event.endAt - event.startAt,
+      triggeredFrames: event.triggeredFrames,
+      maxPga: event.maxPga,
+      peakAt: event.peakAt == null ? null : iso(event.peakAt),
+      samples: spectrum.samples,
+      sampleRateHz: +spectrum.fs.toPrecision(6),
+      totalEnergy,
+      centroidHz: spectrum.centroidHz == null ? null : +spectrum.centroidHz.toFixed(3),
+      peakFrequencyHz: +spectrum.peakFrequencyHz.toFixed(3),
+      bands,
+    };
+  });
+  const pairs = [];
+  for (let i = 0; i < events.length; i++) {
+    for (let j = i + 1; j < events.length; j++) {
+      const similarity = cosine(events[i].bands, events[j].bands);
+      if (similarity != null && similarity >= o.minSimilarity) {
+        pairs.push({ a: events[i].eventId, b: events[j].eventId, similarity: +similarity.toFixed(4) });
+      }
+    }
+  }
+  // Groups are connected components at the requested similarity: A alike B and
+  // B alike C puts all three together even when A and C fall below the threshold.
+  const parent = new Map(events.map(e => [e.eventId, e.eventId]));
+  const find = id => (parent.get(id) === id ? id : (parent.set(id, find(parent.get(id))), parent.get(id)));
+  for (const p of pairs) {
+    const a = find(p.a), b = find(p.b);
+    if (a !== b) parent.set(a, b);
+  }
+  const members = new Map();
+  for (const e of events) {
+    const root = find(e.eventId);
+    if (!members.has(root)) members.set(root, []);
+    members.get(root).push(e.eventId);
+  }
+  const groups = [];
+  for (const ids of members.values()) {
+    if (ids.length < 2) continue;
+    const inner = pairs.filter(p => ids.includes(p.a) && ids.includes(p.b));
+    groups.push({
+      members: ids.sort((a, b) => a - b),
+      size: ids.length,
+      meanSimilarity: +(inner.reduce((s, p) => s + p.similarity, 0) / inner.length).toFixed(4),
+    });
+  }
+  const grouped = new Set(groups.flatMap(g => g.members));
+  const warnings = [];
+  if (rows.length > spectra.length) warnings.push('events_without_waveform');
+  if (!pairs.length) warnings.push('no_similar_pairs');
+  return {
+    ...empty, eventCount: rows.length, analysed: events.length, bandHighHz: +hiHz.toFixed(3),
+    events, pairs, groups,
+    ungrouped: events.map(e => e.eventId).filter(id => !grouped.has(id)),
+    level: events.length >= 2 ? 'ok' : 'unknown', warnings,
+  };
+}
+
 const EARTH_RADIUS_KM = 6371;
 const P_VELOCITY_KMS = 6.5;
 const S_VELOCITY_KMS = 3.5;
@@ -1402,6 +1694,9 @@ export function analyze(db, name, o) {
     case 'get_noise_hourly_profile': return { ...bounds, ...hourlyProfile(db, o) };
     case 'get_signal_quality_timeline': return { ...bounds, ...qualityTimeline(db, o) };
     case 'get_spectral_trend': return { ...bounds, ...spectralTrend(db, o) };
+    case 'get_noise_spectrum_pdf': return { ...bounds, ...noiseSpectrumPdf(db, o) };
+    case 'get_data_presence_map': return { ...bounds, ...dataPresenceMap(db, o) };
+    case 'get_event_similarity': return { ...bounds, ...eventSimilarity(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

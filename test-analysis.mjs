@@ -14,7 +14,7 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_event_detail', 'get_event_comparison', 'get_storage_forecast', 'get_sensor_uptime_analysis',
   'get_waveform_summary', 'get_polarization', 'compare_periods', 'get_adaptive_threshold',
   'get_signal_quality', 'get_noise_hourly_profile', 'get_signal_quality_timeline', 'get_spectral_trend',
-  'get_daily_report'];
+  'get_noise_spectrum_pdf', 'get_data_presence_map', 'get_event_similarity', 'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
 const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
@@ -60,11 +60,14 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 49);
+    assert.equal(new Set(tools).size, 52);
     const argsFor = name => name === 'get_daily_report' ? { date }
       : name === 'match_earthquakes' ? { ...range, threshold: 8, reports: [{ id: 't', time: new Date(start + 500).toISOString(), magnitude: 4 }] }
       : name === 'get_event_comparison' || name === 'compare_periods' ? { ...range, compareFrom: start + 60000 }
-      : name === 'get_signal_quality_timeline' || name === 'get_spectral_trend' ? { ...range, windows: 2 } : range;
+      : name === 'get_signal_quality_timeline' || name === 'get_spectral_trend' || name === 'get_noise_spectrum_pdf'
+        ? { ...range, windows: 2 }
+      : name === 'get_data_presence_map' ? { ...range, buckets: 2 }
+      : name === 'get_event_similarity' ? { ...range, limit: 5 } : range;
     for (const name of [...analysisNames, ...quakeNames]) {
       assert.ok(tools.includes(name));
       const result = await tool(name, argsFor(name));
@@ -800,6 +803,98 @@ async function testLongTermTrends() {
   } finally { wave.close(); }
 }
 
+async function testNoisePdfPresenceAndSimilarity() {
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  assert.ok(store.enabled, store.reason);
+  try {
+    // Three five-second blocks: two at 5 Hz, one at 2 Hz, all with the same axes.
+    const blocks = [[0, 5], [5000, 5], [10000, 2]];
+    for (const [offset, freq] of blocks) {
+      for (let i = 0; i < 10; i++) {
+        const x = [], y = [], z = [];
+        for (let k = 0; k < 25; k++) {
+          const t = (i * 25 + k) / 50;
+          x.push(1.5 * Math.sin(2 * Math.PI * freq * t));
+          y.push(0.2 * Math.sin(2 * Math.PI * 7 * t));
+          z.push(0.3 * Math.sin(2 * Math.PI * 3 * t));
+        }
+        const at = start + offset + i * 500;
+        store.insertFrame({ receivedAt: at, ts: at, frameId: (offset / 5000) * 10 + i, x, y, z, sensorOnline: true, intensity: 1 });
+      }
+    }
+    // Presence: the last three of six buckets of a 30 s range hold nothing.
+    const presence = await store.runAnalysis('get_data_presence_map', { from: start, to: start + 30000, buckets: 6 });
+    assert.equal(presence.bucketMs, 5000);
+    assert.equal(presence.expectedFrames, 10);
+    assert.equal(presence.frames, 30);
+    assert.equal(presence.buckets.length, 6);
+    assert.equal(presence.buckets[0].framesPct, 100);
+    assert.equal(presence.buckets[0].waveformPct, 100);
+    assert.deepEqual(presence.buckets.slice(3).map(b => b.empty), [true, true, true]);
+    assert.equal(presence.summary.emptyBuckets, 3);
+    assert.equal(presence.summary.emptyPct, 50);
+    assert.equal(presence.summary.longestEmptyBuckets, 3);
+    assert.equal(presence.summary.longestEmptyMs, 15000);
+    assert.equal(presence.summary.longestEmptyFrom, new Date(start + 15000).toISOString());
+    assert.equal(presence.level, 'warning');
+    assert.deepEqual(presence.warnings, ['many_empty_buckets']);
+    const noFrames = await store.runAnalysis('get_data_presence_map', { from: start + 600000, to: start + 660000, buckets: 4 });
+    assert.equal(noFrames.level, 'unknown');
+    assert.deepEqual(noFrames.warnings, ['no_frames']);
+
+    // Spectrum distribution: one value per window per band, so percentiles work.
+    const pdf = await store.runAnalysis('get_noise_spectrum_pdf', { from: start, to: start + 15000, windows: 3 });
+    assert.equal(pdf.analysed, 3);
+    assert.equal(pdf.sampleRateHz, 50);
+    assert.equal(pdf.level, 'ok');
+    assert.deepEqual(pdf.warnings, []);
+    const fiveToTen = pdf.bands.find(b => b.band === '5-10Hz');
+    const oneToFive = pdf.bands.find(b => b.band === '1-5Hz');
+    assert.ok(fiveToTen.p50 > 0, 'the 5 Hz blocks put energy in the 5-10 Hz band');
+    assert.ok(oneToFive.p50 > 0, 'the 2 Hz block puts energy in the 1-5 Hz band');
+    assert.ok(fiveToTen.max >= fiveToTen.p99 && fiveToTen.p99 >= fiveToTen.p50);
+    assert.ok(oneToFive.spreadP99P50 > fiveToTen.spreadP99P50,
+      'the band that only one window fills spreads more than the steady one');
+    const pdfEmpty = await store.runAnalysis('get_noise_spectrum_pdf', { from: start + 600000, to: start + 660000, windows: 4 });
+    assert.equal(pdfEmpty.analysed, 0);
+    assert.equal(pdfEmpty.level, 'unknown');
+    assert.deepEqual(pdfEmpty.bands, []);
+    assert.deepEqual(pdfEmpty.warnings, ['no_waveform']);
+
+    // Similarity: the two 5 Hz events group together, the 2 Hz one stays alone.
+    const ids = store.query({ fromMs: start, toMs: start + 15000, order: 'asc', limit: 100 }).map(f => f.id);
+    const ranges = [ids.slice(0, 10), ids.slice(10, 20), ids.slice(20, 30)];
+    store.insertEvents(ranges.map((rows, i) => ({
+      startAt: start + i * 5000, endAt: start + (i + 1) * 5000,
+      firstRowId: rows[0], lastRowId: rows[rows.length - 1],
+      detector: 'test', triggeredFrames: 10, maxPga: 1.5, peakAt: start + i * 5000 + 1000,
+    })));
+    const sim = await store.runAnalysis('get_event_similarity', {});
+    assert.equal(sim.eventCount, 3);
+    assert.equal(sim.analysed, 3);
+    assert.equal(sim.bandHighHz, 25);
+    assert.equal(sim.pairs.length, 1, 'only the two 5 Hz events are alike');
+    assert.equal(sim.pairs[0].similarity, 1);
+    assert.deepEqual(sim.groups, [{ members: [sim.pairs[0].a, sim.pairs[0].b], size: 2, meanSimilarity: 1 }]);
+    assert.equal(sim.ungrouped.length, 1);
+    const alone = sim.events.find(e => e.eventId === sim.ungrouped[0]);
+    assert.ok(alone.peakFrequencyHz > 1.5 && alone.peakFrequencyHz < 2.5, 'the ungrouped event is the 2 Hz block');
+    assert.equal(sim.events.every(e => e.sampleRateHz === 50), true);
+    assert.deepEqual(sim.warnings, []);
+    const strict = await store.runAnalysis('get_event_similarity', { minSimilarity: 0.999 });
+    assert.equal(strict.pairs.length, 1, 'identical shapes stay above a 0.999 threshold');
+  } finally { store.close(); }
+
+  // No stored events at all: an empty answer, not an error.
+  const empty = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  try {
+    const none = await empty.runAnalysis('get_event_similarity', {});
+    assert.equal(none.level, 'unknown');
+    assert.deepEqual(none.pairs, []);
+    assert.deepEqual(none.warnings, ['no_events']);
+  } finally { empty.close(); }
+}
+
 if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
   await import('./server.mjs');
@@ -850,6 +945,14 @@ if (!isMainThread) {
   assert.throws(() => analysisOptions('get_signal_quality_timeline', { windows: 97 }), /Invalid/);
   assert.equal(analysisOptions('get_spectral_trend', {}).windows, 24);
   assert.equal(analysisOptions('get_spectral_trend', {}).axis, 'vector');
+  assert.equal(analysisOptions('get_noise_spectrum_pdf', {}).windows, 48);
+  assert.throws(() => analysisOptions('get_noise_spectrum_pdf', { windows: 1 }), /Invalid/);
+  assert.equal(analysisOptions('get_data_presence_map', {}).buckets, 60);
+  assert.throws(() => analysisOptions('get_data_presence_map', { buckets: 1 }), /Invalid/);
+  assert.equal(analysisOptions('get_event_similarity', {}).limit, 10);
+  assert.equal(analysisOptions('get_event_similarity', {}).bins, 8);
+  assert.equal(analysisOptions('get_event_similarity', {}).minSimilarity, 0.9);
+  assert.throws(() => analysisOptions('get_event_similarity', { minSimilarity: 0 }), /Invalid/);
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
