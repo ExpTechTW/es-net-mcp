@@ -55,7 +55,7 @@ ES_NET_REDACT=0 node server.mjs       # 脫敏關
 
 ## 環境變數（完整清單）
 
-所有設定都能用環境變數給，**CLI 旗標優先於環境變數，環境變數優先於 `--config` 檔**。共 13 個：
+所有設定都能用環境變數給，**CLI 旗標優先於環境變數，環境變數優先於 `--config` 檔**。主要項目如下（FDSN 相關變數另見 [FDSN 服務](#fdsn-服務fdsnws)）：
 
 | 環境變數 | 對應旗標 | 預設 | 說明 |
 |---|---|---|---|
@@ -72,6 +72,8 @@ ES_NET_REDACT=0 node server.mjs       # 脫敏關
 | `ES_NET_STALL_MS` | `--stall-ms <n>` | `20000` | 已連線但這麼久沒有新資料就重新連線（最小 `1000`） |
 | `ES_NET_ANALYSIS_WORKERS` | `--analysis-workers <n>` | `2` | 可同時執行的分析讀取槽數（1–8）；每個槽有獨立的唯讀 SQLite 連線 |
 | `ES_NET_ANALYSIS_TIMEOUT_MS` | `--analysis-timeout-ms <n>` | `60000` | 單次分析超過這個毫秒數就回報錯誤並回收執行緒，而不是讓呼叫端無限等待 |
+| `ES_NET_MCP_PORT` | `--mcp-port <n>` | `0`（關） | 在 `127.0.0.1:<n>` 上提供 MCP JSON-RPC，供 attach 模式連線；daemon 用 |
+| `ES_NET_ATTACH` | `--attach <url>` | — | 只做 stdio↔HTTP 轉發，不錄影、不開 DB、不開 FDSN |
 
 ### 連線 URL 的優先順序
 
@@ -251,6 +253,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_noise_spectrum_pdf` | 各頻帶背景噪音的分布：每頻帶的 p50／p90／p99／max 與 P99 相對中位數的展寬，區分「一直很吵」與「偶爾才吵」 |
 | `get_data_presence_map` | 等寬時段的資料存在圖：每段幀數對預期幀數的百分比、帶波形比例與空段，另附最長連續空段 |
 | `get_event_similarity` | 已存事件的頻譜形狀比對：逐事件頻帶占比、兩兩餘弦相似度，以及相似度門檻下自動分出的群組 |
+| `get_latency_profile` | 逐段的裝置時鐘偏移與傳輸延遲：每段 mean／p50／p95／max，以及整段偏移每天漂移多少毫秒 |
+| `get_alert_load_forecast` | 套用門檻與冷卻後的警報量：觸發幀數、實際警報、被冷卻抑制的次數與逐日明細 |
+| `get_event_trend` | 已存事件隨時間的發生率：按當地日或週分組的筆數、峰值 PGA、平均持續時間與平均觸發幀數 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
@@ -296,6 +301,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 哪個頻帶平常就吵、哪個偶爾才吵 | `get_noise_spectrum_pdf` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","windows":48}` |
 | 昨天哪幾個時段真的沒有資料 | `get_data_presence_map` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":96}` |
 | 已存的事件裡有哪幾筆長得很像 | `get_event_similarity` | `{"limit":20,"minSimilarity":0.85}` |
+| 裝置時鐘是不是一天比一天慢 | `get_latency_profile` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":24}` |
+| 這個門檻加 30 秒冷卻一天會叫幾次 | `get_alert_load_forecast` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","threshold":8,"cooldownMs":30000}` |
+| 這週事件是不是變多了 | `get_event_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","interval":"day"}` |
 | 產生 SeedLink 客戶端要的測站中繼資料 | `export_stationxml` | `{"path":"G:/tmp/ES.686D0.xml"}` |
 
 **時間與估計值**
@@ -461,6 +469,36 @@ node server.mjs --ip <DEVICE_IP> --no-db-identity          # 明確關閉（預�
 
 `net_log` 只在有 `--db-identity` 時才會被查詢與清理；`get_identity` 讀取最後一列，且**仍受脫敏控制**（脫敏開時 SSID 為 `***`、IP 為 `192.168.x.x`）。要匯出完整識別紀錄請自行用 sqlite 工具讀 `net_log`。
 
+## 常駐 daemon 與 attach 模式
+
+MCP client（例如 magpie）是**隨選啟動**伺服器的：沒人呼叫工具，程序就不存在。但這個服務同時負責錄影（SSE → SQLite）與 FDSN，若跟著 MCP 一起生死，client 一重開就斷資料。
+
+`1.16.0` 起可以把兩件事拆開：
+
+| 角色 | 啟動方式 | 做什麼 |
+|---|---|---|
+| daemon | 開機常駐（工作排程器 / nssm / 手動） | 連裝置、寫 DB、跑 FDSN，並在 `--mcp-port` 上提供 MCP JSON-RPC |
+| attach | MCP client 隨選啟動 | 只把 stdio 的 JSON-RPC 轉發給 daemon；不開 DB、不連裝置、不開 FDSN |
+
+```bash
+# daemon：常駐，錄影 + FDSN + MCP over HTTP
+npx -y es-net-mcp@1.16.0 --ip 192.168.50.10 --fdsn --mcp-port 3031
+
+# attach：MCP client 的 stdio 進入點
+npx -y es-net-mcp@1.16.0 --attach http://127.0.0.1:3031
+```
+
+`--mcp-port` 只綁 `127.0.0.1`，不對外暴露；`GET /health` 可確認 daemon 還活著：
+
+```bash
+curl http://127.0.0.1:3031/health
+# {"ok":true,"pid":12345,"version":"1.16.0","uptimeS":3600}
+```
+
+daemon 沒起來時，attach 會對每個請求回 JSON-RPC 錯誤（`-32000 es-net daemon unreachable`），不會靜默失敗。
+
+**注意**：同一台機器只能有一個 daemon 連裝置 —— 兩個進程會各自開一條 SSE，把同一批 frame 重複寫進資料庫。
+
 ## 接入 MCP client
 
 npx（已發佈）或在地 `--prefix`，見 [`mcp-config.json`](./mcp-config.json)。在地目錄速寫：
@@ -482,6 +520,7 @@ npx（已發佈）或在地 `--prefix`，見 [`mcp-config.json`](./mcp-config.js
 ## 檔案
 
 - [`server.mjs`](./server.mjs) — MCP JSON-RPC over stdio + SSE 客戶端（mDNS 主要 / IP 備援、預設脫敏、`bin` 進入點、history ring buffer 2000 幀）
+- [`attach.mjs`](./attach.mjs) — `--attach` 的 stdio↔HTTP 橋接：讓常駐 daemon 與隨選 MCP client 分離
 - [`package.json`](./package.json) — `bin` + `files` 白名單，`npx -y es-net-mcp` 與安裝指令皆由此設定
 - [`decode.mjs`](./decode.mjs) — info/status/data 二進位封包解碼器（含 CRC、Exp-Golomb、`redact()`；info v1–v4、status v1–v6）
 - [`dashboard.mjs`](./dashboard.mjs) — 官網儀表板指標：RSSI 等級、傾斜角、auth/PHY/斷線原因標籤、RMS/峰值、震度歷史、串流統計

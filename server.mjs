@@ -21,6 +21,8 @@
 // Zero dependencies: Node >=18 built-ins only (fetch + ReadableStream). Local history needs node:sqlite (Node >=22.5).
 import fs from "node:fs";
 import os from "node:os";
+import http from "node:http";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { decodeFrame, intensityBucket, redact, maskId, maskIp } from "./decode.mjs";
 import { buildDashboard, waveStats as waveStatsLocal, intensityHistory as intensityHistoryLocal, authLabel, phyLabel, reasonLabel, rssiLevel, taskStateLabel, transportLabel } from "./dashboard.mjs";
 import { openStoreSafe, defaultDbPath } from "./db.mjs";
@@ -80,13 +82,24 @@ function parseArgs(argv) {
     }
     if (key === "--fdsn") { out.fdsn = "true"; continue; }
     if (key === "--no-fdsn") { out.fdsn = "false"; continue; }
+    if (key === "--attach") {
+      if (eq > 0) out.attach = val;
+      else if (argv[i + 1] && !argv[i + 1].startsWith("--")) { out.attach = argv[i + 1]; i++; }
+      else out.attach = "http://127.0.0.1:3031";
+      continue;
+    }
+    if (key === "--mcp-port") {
+      out["mcp-port"] = val;
+      if (eq < 0) i++;
+      continue;
+    }
   }
   return out;
 }
 const CLI = parseArgs(process.argv.slice(2));
 // --help / --version must not touch stdout JSON-RPC stream: print to stderr and exit before connecting.
 if (CLI.help || CLI.h) {
-  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --analysis-workers <n>   Parallel analysis readers, 1-8 (env ES_NET_ANALYSIS_WORKERS, default 2)\n  --analysis-timeout-ms <n> One analysis call fails after this many ms instead of hanging (env ES_NET_ANALYSIS_TIMEOUT_MS, default 60000)\n  --fdsn-max-frames <n>    FDSN dataselect guard: max frames per channel window (env ES_NET_FDSN_MAX_FRAMES, default 1000000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, export_stationxml, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
+  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --analysis-workers <n>   Parallel analysis readers, 1-8 (env ES_NET_ANALYSIS_WORKERS, default 2)\n  --analysis-timeout-ms <n> One analysis call fails after this many ms instead of hanging (env ES_NET_ANALYSIS_TIMEOUT_MS, default 60000)\n  --fdsn-max-frames <n>    FDSN dataselect guard: max frames per channel window (env ES_NET_FDSN_MAX_FRAMES, default 1000000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --mcp-port <n>           Serve the MCP JSON-RPC over HTTP on 127.0.0.1:<n> (env ES_NET_MCP_PORT; 0 = off)\n  --attach <url>           Forward stdio JSON-RPC to a running daemon's --mcp-port (env ES_NET_ATTACH)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, export_stationxml, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
 process.stderr.write(`Analysis: ${ANALYSIS_TOOLS.map(t => t.name).join(', ')}\n`);
 process.stderr.write(`Events: ${EVENT_TOOLS.map(t => t.name).join(', ')}\n`);
 process.stderr.write(`Alerts: ${ALERT_TOOLS.map(t => t.name).join(', ')}\n`);
@@ -96,6 +109,14 @@ process.stderr.write(`Alerts: ${ALERT_TOOLS.map(t => t.name).join(', ')}\n`);
 if (CLI.version || CLI.v) {
   process.stderr.write(`es-net-mcp ${VERSION}\n`);
   process.exit(0);
+}
+// Attach mode: proxy stdio JSON-RPC to a running daemon instead of recording.
+// Nothing below this point runs: no database, device stream or FDSN server.
+const ATTACH_URL = CLI.attach ?? process.env.ES_NET_ATTACH ?? null;
+if (ATTACH_URL) {
+  const { bridge } = await import("./attach.mjs");
+  await bridge({ url: ATTACH_URL, log: (m) => process.stderr.write(`[es-net-mcp] ${m}\n`) });
+  await new Promise(() => {});
 }
 const configPath = CLI.config ?? process.env.ES_NET_CONFIG;
 const config = configPath ? loadConfig(configPath) : {};
@@ -246,6 +267,13 @@ const FDSN_MAX_FRAMES = (() => {
 })();
 const FDSN_NETWORK = "ES";
 const FDSN_GAP_MS = 1500; // longer than the 500 ms frame interval: a real gap
+
+// Optional MCP-over-HTTP listener: lets a daemon record and serve FDSN while
+// an on-demand stdio client (magpie) attaches to it (see attach.mjs).
+const MCP_HTTP_PORT = (() => {
+  const n = Number(CLI['mcp-port'] ?? process.env.ES_NET_MCP_PORT ?? config['mcp-port']);
+  return Number.isSafeInteger(n) && n > 0 && n < 65536 ? n : 0;
+})();
 
 // The bind address is often 0.0.0.0, which is not something a client can dial;
 // report a usable LAN address so the tool output can be pasted into ObsPy.
@@ -1226,7 +1254,23 @@ async function callTool(name, args) {
 }
 
 // ---------------- JSON-RPC stdio ----------------
-function send(obj) { process.stdout.write(JSON.stringify(obj) + "\n"); }
+// A request's output is collected in an AsyncLocalStorage bucket so the same
+// send() can serve stdout (stdio) and HTTP (/mcp) without mixing replies.
+const rpcScope = new AsyncLocalStorage();
+const queuedNotifications = [];
+
+function send(obj) {
+  const bucket = rpcScope.getStore();
+  if (bucket) { bucket.push(obj); return; }
+  if (MCP_HTTP_PORT) {
+    // Daemon mode has no stdio reader: keep server-initiated notifications for
+    // the next /mcp call instead of losing them on a closed stdout.
+    queuedNotifications.push(obj);
+    if (queuedNotifications.length > 200) queuedNotifications.shift();
+    return;
+  }
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
 function result(id, r) { send({ jsonrpc: "2.0", id, result: r }); }
 function rpcError(id, code, message) { send({ jsonrpc: "2.0", id, error: { code, message } }); }
 
@@ -1265,6 +1309,40 @@ async function handle(msg) {
   if (id !== undefined) rpcError(id, -32601, `method not found: ${method}`);
 }
 
+// Optional MCP-over-HTTP endpoint for attach clients (see attach.mjs).
+if (MCP_HTTP_PORT) {
+  const server = http.createServer(async (req, res) => {
+    if (req.method === "GET" && req.url === "/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, pid: process.pid, version: VERSION, uptimeS: Math.round(process.uptime()) }));
+      return;
+    }
+    if (req.method !== "POST" || req.url !== "/mcp") {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "POST /mcp or GET /health" }));
+      return;
+    }
+    let body = "";
+    try {
+      for await (const chunk of req) {
+        body += chunk;
+        if (body.length > 4 * 1024 * 1024) throw new Error("request body too large");
+      }
+      const msg = JSON.parse(body);
+      const bucket = queuedNotifications.splice(0);
+      await rpcScope.run(bucket, () => handle(msg));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(bucket));
+    } catch (e) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: String(e && e.message || e) }));
+    }
+  });
+  server.listen(MCP_HTTP_PORT, "127.0.0.1", () => {
+    process.stderr.write(`[es-net-mcp] MCP bridge on http://127.0.0.1:${MCP_HTTP_PORT}/mcp\n`);
+  });
+}
+
 let stdinBuf = "";
 process.stdin.on("error", () => {});
 process.stdin.setEncoding("utf8");
@@ -1277,7 +1355,12 @@ process.stdin.on("data", (chunk) => {
     if (!line) continue;
     let msg;
     try { msg = JSON.parse(line); } catch { continue; }
-    handle(msg).catch((e) => rpcError(msg.id ?? null, -32603, String(e && e.message || e)));
+    const bucket = [];
+    rpcScope.run(bucket, () => handle(msg)).catch((e) => {
+      bucket.push({ jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32603, message: String(e && e.message || e) } });
+    }).finally(() => {
+      for (const out of bucket) process.stdout.write(JSON.stringify(out) + "\n");
+    });
   }
 });
 
