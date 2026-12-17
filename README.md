@@ -74,6 +74,7 @@ ES_NET_REDACT=0 node server.mjs       # 脫敏關
 | `ES_NET_ANALYSIS_TIMEOUT_MS` | `--analysis-timeout-ms <n>` | `60000` | 單次分析超過這個毫秒數就回報錯誤並回收執行緒，而不是讓呼叫端無限等待 |
 | `ES_NET_MCP_PORT` | `--mcp-port <n>` | `0`（關） | 在 `127.0.0.1:<n>` 上提供 MCP JSON-RPC，供 attach 模式連線；daemon 用 |
 | `ES_NET_ATTACH` | `--attach <url>` | — | 只做 stdio↔HTTP 轉發，不錄影、不開 DB、不開 FDSN |
+| `ES_NET_LOG_TS` | `--log-ts` / `--no-log-ts` | `1`（開） | 每行 stderr 加上本地時間戳（`YYYY-MM-DD HH:mm:ss.mmm`）；常駐 daemon 寫 log 檔時特別有用 |
 
 ### 連線 URL 的優先順序
 

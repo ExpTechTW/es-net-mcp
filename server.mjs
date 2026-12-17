@@ -93,13 +93,15 @@ function parseArgs(argv) {
       if (eq < 0) i++;
       continue;
     }
+    if (key === "--no-log-ts") { out["log-ts"] = "false"; continue; }
+    if (key === "--log-ts") { out["log-ts"] = eq > 0 ? val : "true"; continue; }
   }
   return out;
 }
 const CLI = parseArgs(process.argv.slice(2));
 // --help / --version must not touch stdout JSON-RPC stream: print to stderr and exit before connecting.
 if (CLI.help || CLI.h) {
-  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --analysis-workers <n>   Parallel analysis readers, 1-8 (env ES_NET_ANALYSIS_WORKERS, default 2)\n  --analysis-timeout-ms <n> One analysis call fails after this many ms instead of hanging (env ES_NET_ANALYSIS_TIMEOUT_MS, default 60000)\n  --fdsn-max-frames <n>    FDSN dataselect guard: max frames per channel window (env ES_NET_FDSN_MAX_FRAMES, default 1000000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --mcp-port <n>           Serve the MCP JSON-RPC over HTTP on 127.0.0.1:<n> (env ES_NET_MCP_PORT; 0 = off)\n  --attach <url>           Forward stdio JSON-RPC to a running daemon's --mcp-port (env ES_NET_ATTACH)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, export_stationxml, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
+  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --analysis-workers <n>   Parallel analysis readers, 1-8 (env ES_NET_ANALYSIS_WORKERS, default 2)\n  --analysis-timeout-ms <n> One analysis call fails after this many ms instead of hanging (env ES_NET_ANALYSIS_TIMEOUT_MS, default 60000)\n  --fdsn-max-frames <n>    FDSN dataselect guard: max frames per channel window (env ES_NET_FDSN_MAX_FRAMES, default 1000000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --mcp-port <n>           Serve the MCP JSON-RPC over HTTP on 127.0.0.1:<n> (env ES_NET_MCP_PORT; 0 = off)\n  --attach <url>           Forward stdio JSON-RPC to a running daemon's --mcp-port (env ES_NET_ATTACH)\n  --log-ts / --no-log-ts   Prefix every stderr line with a local timestamp (env ES_NET_LOG_TS, default on)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, export_stationxml, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
 process.stderr.write(`Analysis: ${ANALYSIS_TOOLS.map(t => t.name).join(', ')}\n`);
 process.stderr.write(`Events: ${EVENT_TOOLS.map(t => t.name).join(', ')}\n`);
 process.stderr.write(`Alerts: ${ALERT_TOOLS.map(t => t.name).join(', ')}\n`);
@@ -109,6 +111,27 @@ process.stderr.write(`Alerts: ${ALERT_TOOLS.map(t => t.name).join(', ')}\n`);
 if (CLI.version || CLI.v) {
   process.stderr.write(`es-net-mcp ${VERSION}\n`);
   process.exit(0);
+}
+// Timestamp every stderr line: a daemon writes to a log file that has no other
+// clock, and MCP clients show stderr verbatim. Applied after --help/--version so
+// those stay clean; disable with --no-log-ts or ES_NET_LOG_TS=0.
+const LOG_TIMESTAMPS = (() => {
+  const pick = CLI['log-ts'] ?? process.env.ES_NET_LOG_TS;
+  if (pick == null) return true;
+  return !/^(0|false|off|no)$/i.test(String(pick));
+})();
+if (LOG_TIMESTAMPS) {
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  const stamp = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+  };
+  const rawWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, encoding, callback) => {
+    const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    const out = text.split("\n").map((line, i, all) => (i === all.length - 1 && line === "" ? "" : `${stamp()} ${line}\n`)).join("");
+    return rawWrite(out, typeof encoding === "string" ? encoding : callback);
+  };
 }
 // Attach mode: proxy stdio JSON-RPC to a running daemon instead of recording.
 // Nothing below this point runs: no database, device stream or FDSN server.
