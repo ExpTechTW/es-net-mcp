@@ -265,7 +265,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 
 ### 歷史分析範例
 
-以上 26 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+以上 29 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
 
@@ -440,6 +440,14 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 `get_data_presence_map` 把區間等分成 `buckets`（預設 60，最多 2,000）段，逐段給 `frames`（所有落庫的列）、`valid`（有效幀）、`waveform`（帶波形的列）、`samples`，以及 `framesPct`（對 `bucketMs / frameMs` 的預期幀數取百分比，最高 100%）與 `waveformPct`（帶波形的列占該段幀數的比例）。`summary` 給空段數、空段百分比與最長連續空段（`longestEmptyBuckets`／`longestEmptyMs`／`longestEmptyFrom`）。沒資料的段標記 `empty`，空段超過一成回報 `many_empty_buckets`，全部皆空則回報 `no_frames` 且 `level: unknown`。與 `check_data_quality` 的分工：那支統計整段的缺口與覆蓋率總量，這支給的是可以畫成熱圖、能直接指認「哪一段真的沒有資料」的逐段結果。
 
 `get_event_similarity` 讀 `events` 表裡最近 `limit`（預設 10，最多 20）筆已存事件，對每筆取它幀列範圍內最多 200 幀的波形，算三軸合成頻譜後重採樣成 `bins`（預設 8）個等寬頻帶並正規化成占比，再兩兩算餘弦相似度。相似度大於等於 `minSimilarity`（預設 0.9）的配對列在 `pairs`，並用連通分量分成 `groups`（A 像 B、B 像 C 時三筆同組，即使 A 與 C 低於門檻），其餘列在 `ungrouped`。每筆事件另附 `centroidHz`、`peakFrequencyHz`、`totalEnergy` 與 `sampleRateHz`（由幀數與時間跨度推得）。事件表不存在、沒有事件或只有一筆可用波形時不會報錯，改回報 `no_events_table`／`no_events`／`too_few_events` 並讓 `level` 為 `unknown`。**相似只代表頻譜形狀接近，不代表同一來源**：單站無法定位，形狀相似也可能是同一類環境噪音。
+
+**運維可用性**
+
+`get_latency_profile` 把區間等分成 `buckets`（預設 48）段，逐段統計「接收時間 − 裝置時間」的 `mean`／`p50`／`p95`／`min`／`max`：這段差值同時包含裝置時鐘偏差與網路／佇列延遲。`driftPerDayMs` 是對各段中位數做最小平方直線後換算成每天的漂移量，藉此分辨「固定的傳輸延遲」與「時鐘正在走掉」；`medianOffsetMs` 是整段中位數，`clockAheadFrames` 是裝置時間超前接收時間的幀數（時鐘快於主機時會出現負延遲）。這個值會被裝置的時鐘校正與伺服器的處理排隊影響，判讀漂移時要看整段趨勢而不是單一段。
+
+`get_alert_load_forecast` 用歷史資料回答「這個門檻加這個冷卻，一天會叫幾次」。它取出 `pga >= threshold` 的有效幀，依 `recv_at` 順序模擬 `cooldownMs` 冷卻：距離上一次警報不到冷卻時間的觸發算 `suppressed`，其餘算 `alerts`。回傳 `triggeredSharePct`（觸發幀占全部有效幀）、`alertsPerDay`、警報間隔的平均與中位數，以及依 `utcOffsetMinutes`（預設 480）分日的 `days` 明細。與 `get_adaptive_threshold` 的分工：那支建議門檻，這支評估門檻加上冷卻後的實際負載。超過 20,000 個觸發幀時只計前 20,000 個並回報 `truncated_scan`；區間不到一天時 `alertsPerDay` 只是外推，會回報 `short_span`。
+
+`get_event_trend` 讀 `events` 表，按 `interval`（`day` 或 `week`，邊界依 `utcOffsetMinutes` 預設 480）分組，每組給事件數、峰值 PGA、平均持續時間與平均觸發幀數，另附 `total`、`eventsPerDay` 與 `busiest`（事件最多的那一組）。它看的是「已存事件」的發生率，不是所有振動：只有被 `save_alert` 或 `set_alert_rule` 自動捕捉存下來的候選才會計入。事件表不存在或區間內沒有事件時回傳空結果與 `no_events_table`／`no_events`，少於三筆時回報 `few_events`。
 
 ## 本地微型資料庫（SQLite）
 
