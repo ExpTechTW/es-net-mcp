@@ -14,7 +14,8 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_event_detail', 'get_event_comparison', 'get_storage_forecast', 'get_sensor_uptime_analysis',
   'get_waveform_summary', 'get_polarization', 'compare_periods', 'get_adaptive_threshold',
   'get_signal_quality', 'get_noise_hourly_profile', 'get_signal_quality_timeline', 'get_spectral_trend',
-  'get_noise_spectrum_pdf', 'get_data_presence_map', 'get_event_similarity', 'get_daily_report'];
+  'get_noise_spectrum_pdf', 'get_data_presence_map', 'get_event_similarity',
+  'get_latency_profile', 'get_alert_load_forecast', 'get_event_trend', 'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
 const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
@@ -60,7 +61,7 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 52);
+    assert.equal(new Set(tools).size, 59);
     const argsFor = name => name === 'get_daily_report' ? { date }
       : name === 'match_earthquakes' ? { ...range, threshold: 8, reports: [{ id: 't', time: new Date(start + 500).toISOString(), magnitude: 4 }] }
       : name === 'get_event_comparison' || name === 'compare_periods' ? { ...range, compareFrom: start + 60000 }
@@ -95,6 +96,13 @@ async function exerciseServer(file) {
     assert.equal(alertStatus.counts.raised, 0, 'no frames arrive in this harness, so nothing fires');
     assert.equal((await tool('clear_alerts', {})).structuredContent.cleared, 0);
     assert.equal((await tool('set_alert_rule', { clear: true })).structuredContent.cleared, true);
+    // Health alerts have their own rule; keep it disabled so a test server never
+    // starts a background evaluation, but prove the tool route is wired.
+    const healthRule = (await tool('set_health_alert_rule', { warnings: ['data_gaps'], intervalMs: 300000, enabled: false })).structuredContent;
+    assert.deepEqual(healthRule.rule.warnings, ['data_gaps']);
+    assert.equal(healthRule.rule.enabled, false);
+    assert.equal((await tool('get_health_alert_status', {})).structuredContent.rule.enabled, false);
+    assert.equal((await tool('set_health_alert_rule', { clear: true })).structuredContent.cleared, true);
     if (file) {
       assert.equal((await tool('query_status_history', range)).structuredContent.count, 2); // [start, start + 120s)
       // The file path must survive the worker boundary or disk figures vanish.
@@ -223,6 +231,11 @@ async function testHistory(file) {
     const health = await call('get_health_report');
     assert.equal(health.level, 'warning');
     for (const warning of ['possible_restart', 'low_heap', 'weak_wifi', 'sensor_fault', 'high_cpu']) assert.ok(health.warnings.includes(warning));
+    assert.equal(health.dataGaps.present, true);
+    assert.equal(health.dataGaps.gapCount, 1);
+    assert.equal(health.dataGaps.significantGapCount, 1);
+    assert.ok(health.dataGaps.estimatedCoveragePct < 95);
+    assert.equal(typeof health.sequenceAnomaly.present, 'boolean');
     const base = await call('get_noise_baseline', { maxPga: 3 });
     assert.equal(base.pga.frames, 3);
     assert.equal(base.vectorRms.p50, 2);
@@ -841,6 +854,18 @@ async function testNoisePdfPresenceAndSimilarity() {
     const noFrames = await store.runAnalysis('get_data_presence_map', { from: start + 600000, to: start + 660000, buckets: 4 });
     assert.equal(noFrames.level, 'unknown');
     assert.deepEqual(noFrames.warnings, ['no_frames']);
+    // Two frames 30 hours apart in a 40-hour range leave the two middle buckets
+    // empty. The drift must follow the bucket numbers (3 buckets apart), not the
+    // array positions (1 apart), or the clock looks three times as fast.
+    const gapStore = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+    try {
+      gapStore.insertFrame({ receivedAt: start, ts: start - 20, frameId: 1, x: [1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+      gapStore.insertFrame({ receivedAt: start + 30 * 3600000, ts: start + 30 * 3600000 - 30, frameId: 2, x: [1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+      const gap = await gapStore.runAnalysis('get_latency_profile', { from: start, to: start + 40 * 3600000, buckets: 4 });
+      assert.equal(gap.frames, 2);
+      assert.equal(gap.buckets.length, 2, 'empty buckets are left out of the answer');
+      assert.ok(gap.driftPerDayMs > 7 && gap.driftPerDayMs < 9, `10 ms over three buckets is ~8 ms/day, got ${gap.driftPerDayMs}`);
+    } finally { gapStore.close(); }
 
     // Spectrum distribution: one value per window per band, so percentiles work.
     const pdf = await store.runAnalysis('get_noise_spectrum_pdf', { from: start, to: start + 15000, windows: 3 });
@@ -875,7 +900,8 @@ async function testNoisePdfPresenceAndSimilarity() {
     assert.equal(sim.bandHighHz, 25);
     assert.equal(sim.pairs.length, 1, 'only the two 5 Hz events are alike');
     assert.equal(sim.pairs[0].similarity, 1);
-    assert.deepEqual(sim.groups, [{ members: [sim.pairs[0].a, sim.pairs[0].b], size: 2, meanSimilarity: 1 }]);
+    // Group members are reported in ascending id order, not pair order.
+    assert.deepEqual(sim.groups, [{ members: [sim.pairs[0].a, sim.pairs[0].b].sort((x, y) => x - y), size: 2, meanSimilarity: 1 }]);
     assert.equal(sim.ungrouped.length, 1);
     const alone = sim.events.find(e => e.eventId === sim.ungrouped[0]);
     assert.ok(alone.peakFrequencyHz > 1.5 && alone.peakFrequencyHz < 2.5, 'the ungrouped event is the 2 Hz block');
@@ -891,6 +917,107 @@ async function testNoisePdfPresenceAndSimilarity() {
     const none = await empty.runAnalysis('get_event_similarity', {});
     assert.equal(none.level, 'unknown');
     assert.deepEqual(none.pairs, []);
+    assert.deepEqual(none.warnings, ['no_events']);
+  } finally { empty.close(); }
+}
+
+async function testOpsTrends() {
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  assert.ok(store.enabled, store.reason);
+  try {
+    // Receive time runs ahead of device time by 20 ms plus 10 ms per day.
+    for (let i = 0; i < 40; i++) {
+      const at = start + i * 3600000;
+      const lag = 20 + (i / 24) * 10;
+      store.insertFrame({ receivedAt: at, ts: at - Math.round(lag), frameId: i,
+        x: [1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+    }
+    const latency = await store.runAnalysis('get_latency_profile', {
+      from: start, to: start + 40 * 3600000, buckets: 4,
+    });
+    assert.equal(latency.frames, 40);
+    assert.equal(latency.medianOffsetMs, 30);
+    assert.ok(latency.driftPerDayMs > 9 && latency.driftPerDayMs < 11, `the clock walks ~10 ms/day, got ${latency.driftPerDayMs}`);
+    assert.equal(latency.clockAheadFrames, 0);
+    assert.deepEqual(latency.warnings, []);
+    assert.equal(latency.level, 'ok');
+    assert.ok(latency.buckets[0].meanMs < latency.buckets[3].meanMs, 'the offset grows across the buckets');
+    assert.ok(latency.buckets[0].p95Ms >= latency.buckets[0].p50Ms);
+    const noFrames = await store.runAnalysis('get_latency_profile', {
+      from: start + 900 * 3600000, to: start + 940 * 3600000, buckets: 4,
+    });
+    assert.equal(noFrames.level, 'unknown');
+    assert.deepEqual(noFrames.warnings, ['no_frames']);
+
+    // Twenty loud frames every 500 ms with a 2 s cooldown: one alert per four.
+    for (let i = 0; i < 20; i++) {
+      const at = start + i * 500;
+      const pga = i % 2 === 0 ? 10 : 12;
+      store.insertFrame({ receivedAt: at, ts: at, frameId: 100 + i, x: [pga], y: [0], z: [0], sensorOnline: true, intensity: 2 });
+    }
+    const load = await store.runAnalysis('get_alert_load_forecast', {
+      from: start, to: start + 10000, threshold: 8, cooldownMs: 2000,
+    });
+    assert.equal(load.frames, 21, 'the hourly frame and the loud ones are all valid frames');
+    assert.equal(load.triggeredFrames, 20);
+    assert.equal(load.alerts, 5);
+    assert.equal(load.suppressed, 15);
+    assert.equal(load.days.length, 1);
+    assert.equal(load.days[0].alerts, 5);
+    assert.equal(load.days[0].suppressed, 15);
+    assert.equal(load.days[0].maxPga, 12);
+    assert.equal(load.meanIntervalBetweenAlertsMs, 2000);
+    assert.equal(load.medianIntervalBetweenAlertsMs, 2000);
+    assert.ok(load.warnings.includes('short_span'), 'a ten-second span cannot forecast a day');
+    const quiet = await store.runAnalysis('get_alert_load_forecast', {
+      from: start + 400 * 3600000, to: start + 440 * 3600000, threshold: 8,
+    });
+    assert.equal(quiet.alerts, 0);
+    assert.deepEqual(quiet.warnings, ['no_frames']);
+    const noCooldown = await store.runAnalysis('get_alert_load_forecast', {
+      from: start, to: start + 10000, threshold: 8, cooldownMs: 0,
+    });
+    assert.equal(noCooldown.alerts, 20, 'with no cooldown every trigger is an alert');
+    // A trigger two days later must land in a second day bucket, and the day
+    // list has to stay in calendar order for charting.
+    store.insertFrame({ receivedAt: start + 2 * 86400000 + 1000, ts: start + 2 * 86400000, frameId: 500, x: [9], y: [0], z: [0], sensorOnline: true, intensity: 2 });
+    const multiDay = await store.runAnalysis('get_alert_load_forecast', {
+      from: start, to: start + 3 * 86400000, threshold: 8, cooldownMs: 60000,
+    });
+    assert.equal(multiDay.days.length, 2);
+    assert.deepEqual(multiDay.days.map(d => d.date), [...multiDay.days.map(d => d.date)].sort());
+    assert.equal(multiDay.days[1].alerts, 1);
+
+    // Three saved candidates over four days: two on the first local day.
+    const ids = store.query({ fromMs: start, toMs: start + 10000, order: 'asc', limit: 100 }).map(f => f.id);
+    store.insertEvents([
+      { startAt: start + 1000, endAt: start + 3000, firstRowId: ids[0], lastRowId: ids[4], detector: 'test', triggeredFrames: 5, maxPga: 10, peakAt: start + 2000 },
+      { startAt: start + 6000, endAt: start + 9000, firstRowId: ids[5], lastRowId: ids[9], detector: 'test', triggeredFrames: 4, maxPga: 12, peakAt: start + 7000 },
+      { startAt: start + 2 * 86400000 + 5000, endAt: start + 2 * 86400000 + 8000, firstRowId: ids[0], lastRowId: ids[1], detector: 'test', triggeredFrames: 3, maxPga: 9, peakAt: start + 2 * 86400000 + 6000 },
+    ]);
+    const trend = await store.runAnalysis('get_event_trend', { from: start, to: start + 4 * 86400000 });
+    assert.equal(trend.total, 3);
+    assert.equal(trend.eventsPerDay, 0.75);
+    assert.equal(trend.busiest.count, 2);
+    assert.equal(trend.buckets.length, 2);
+    assert.equal(trend.buckets[0].count, 2);
+    assert.equal(trend.buckets[0].maxPga, 12);
+    assert.equal(trend.buckets[0].meanDurationMs, 2500);
+    assert.equal(trend.buckets[0].meanTriggeredFrames, 4.5);
+    assert.equal(trend.buckets[1].count, 1);
+    assert.equal(trend.buckets[1].maxPga, 9);
+    assert.deepEqual(trend.warnings, []);
+    const weekly = await store.runAnalysis('get_event_trend', { from: start, to: start + 14 * 86400000, interval: 'week' });
+    assert.equal(weekly.buckets.length, 1);
+    assert.equal(weekly.buckets[0].count, 3, 'a fortnight of events lands in one ISO Monday week');
+    assert.equal(weekly.busiest.count, 3);
+  } finally { store.close(); }
+
+  const empty = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  try {
+    const none = await empty.runAnalysis('get_event_trend', { from: start, to: start + 86400000 });
+    assert.equal(none.level, 'unknown');
+    assert.equal(none.total, 0);
     assert.deepEqual(none.warnings, ['no_events']);
   } finally { empty.close(); }
 }
@@ -953,6 +1080,12 @@ if (!isMainThread) {
   assert.equal(analysisOptions('get_event_similarity', {}).bins, 8);
   assert.equal(analysisOptions('get_event_similarity', {}).minSimilarity, 0.9);
   assert.throws(() => analysisOptions('get_event_similarity', { minSimilarity: 0 }), /Invalid/);
+  assert.equal(analysisOptions('get_latency_profile', {}).buckets, 48);
+  assert.throws(() => analysisOptions('get_latency_profile', { buckets: 1 }), /Invalid/);
+  assert.equal(analysisOptions('get_alert_load_forecast', {}).cooldownMs, 30000);
+  assert.throws(() => analysisOptions('get_alert_load_forecast', { cooldownMs: -1 }), /Invalid/);
+  assert.equal(analysisOptions('get_event_trend', {}).interval, 'day');
+  assert.throws(() => analysisOptions('get_event_trend', { interval: 'hour' }), /Invalid/);
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
@@ -968,6 +1101,8 @@ if (!isMainThread) {
       testWaveformAndPolarization();
       await testPeriodsAndThresholds();
       await testLongTermTrends();
+      await testNoisePdfPresenceAndSimilarity();
+      await testOpsTrends();
       testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');

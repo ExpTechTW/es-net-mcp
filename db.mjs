@@ -319,6 +319,30 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     const stEventReplayCount = db.prepare('SELECT COUNT(*) AS c FROM frames WHERE id BETWEEN ? AND ?');
     const stEventFirstRow = db.prepare('SELECT id FROM frames WHERE id = ?');
     const stEventLastRow = db.prepare('SELECT id FROM frames WHERE id = ?');
+    // COUNT(*) on a 300 MB frames table reads every page and has made
+    // get_db_stats take longer than the caller's timeout. Keep the count in a
+    // meta row, maintain it on insert/prune, and backfill it once in the
+    // background for databases created before this counter existed.
+    const stMetaGet = db.prepare('SELECT v FROM meta WHERE k = ?');
+    const stMetaSet = db.prepare('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v');
+    let frameCount = null;
+    try {
+      const row = stMetaGet.get('frame_count');
+      const saved = Number(row?.v);
+      if (Number.isFinite(saved) && saved >= 0) frameCount = saved;
+    } catch { /* meta may be missing on an old file */ }
+    const rememberFrameCount = (n) => {
+      frameCount = n;
+      try { stMetaSet.run('frame_count', String(n)); } catch { /* counting still works in memory */ }
+    };
+    const warmFrameCount = () => {
+      if (frameCount != null) return;
+      try { rememberFrameCount(Number(db.prepare('SELECT COUNT(*) AS c FROM frames').get().c || 0)); } catch { /* leave null */ }
+    };
+    if (frameCount == null) {
+      const warm = setTimeout(warmFrameCount, 0);
+      warm.unref?.();
+    }
 
     let queue = [];
     let lastFlush = 0;
@@ -328,6 +352,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       if (!queue.length || closed) return 0;
       const batch = queue;
       queue = [];
+      const nextFrameCount = frameCount == null ? null : frameCount + batch.length;
       db.exec("BEGIN");
       try {
         for (const d of batch) {
@@ -347,12 +372,16 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
             s.n ? packWave(d) : null,
           );
         }
+        // Keep the cached count and the rows in the same transaction, so a
+        // crash cannot leave stats believing in rows that were rolled back.
+        if (nextFrameCount != null) stMetaSet.run('frame_count', String(nextFrameCount));
         db.exec("COMMIT");
       } catch (e) {
         try { db.exec("ROLLBACK"); } catch { /* ignore */ }
         say(`[db] insert failed: ${e && e.message || e}`);
         return 0;
       }
+      if (nextFrameCount != null) frameCount = nextFrameCount;
       lastFlush = Date.now();
       return batch.length;
     };
@@ -364,6 +393,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       const r2 = db.prepare("DELETE FROM status_log WHERE ts < ?").run(cutoff);
       let r3 = { changes: 0 };
       try { r3 = db.prepare("DELETE FROM net_log WHERE ts < ?").run(cutoff); } catch { /* table may not exist yet */ }
+      if (frameCount != null) rememberFrameCount(Math.max(0, frameCount - Number(r1.changes || 0)));
       return Number(r1.changes || 0) + Number(r2.changes || 0) + Number(r3.changes || 0);
     };
 
@@ -411,7 +441,12 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     const stats = () => {
       flush();
       const one = (sql, ...p) => db.prepare(sql).get(...p);
-      const f = one("SELECT COUNT(*) AS c, MIN(recv_at) AS a, MAX(recv_at) AS b FROM frames");
+      const f = one("SELECT MIN(recv_at) AS a, MAX(recv_at) AS b FROM frames");
+      let frames = frameCount;
+      if (frames == null) {
+        try { frames = Number(one("SELECT COUNT(*) AS c FROM frames").c || 0); rememberFrameCount(frames); }
+        catch { frames = 0; }
+      }
       const s = one("SELECT COUNT(*) AS c, MIN(ts) AS a, MAX(ts) AS b FROM status_log");
       let idRows = 0;
       try { idRows = Number(one("SELECT COUNT(*) AS c FROM net_log").c || 0); } catch { /* ignore */ }
@@ -421,7 +456,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       try { shmBytes = fs.statSync(`${file}-shm`).size; } catch { /* ignore */ }
       return {
         enabled: true, engine: "sqlite (node:sqlite)", path: file, bytes, walBytes, shmBytes, totalBytes: bytes + walBytes + shmBytes,
-        frames: Number(f.c || 0),
+        frames,
         firstFrameAt: f.a ? new Date(f.a).toISOString() : null,
         lastFrameAt: f.b ? new Date(f.b).toISOString() : null,
         statusRows: Number(s.c || 0),

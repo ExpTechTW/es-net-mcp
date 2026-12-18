@@ -1,6 +1,6 @@
 {
   "name": "es-net-mcp",
-  "version": "1.16.1",
+  "version": "1.17.0",
   "description": "MCP server for ESP32 ES-Net device via http://es-net.local/events (primary, mDNS) with IP fallback via --ip/ES_NET_IP (SSE, binary frames; local SQLite history; output redacted by default)",
   "type": "module",
   "main": "./server.mjs",
@@ -15,6 +15,7 @@
     "analysis-worker.mjs",
     "events.mjs",
     "alerts.mjs",
+    "health-alerts.mjs",
     "config.mjs",
     "db.mjs",
     "mseed.mjs",
@@ -38,7 +39,7 @@
   "scripts": {
     "start": "node server.mjs",
     "start:ip": "node server.mjs --ip <DEVICE_IP>",
-    "test": "node test-decode.mjs && node test-db.mjs && node test-config.mjs && node test-analysis.mjs && node test-live.mjs && node test-stationxml.mjs && node test-fdsn.mjs && node test-attach.mjs"
+    "test": "node test-decode.mjs && node test-db.mjs && node test-config.mjs && node test-analysis.mjs && node test-health-alerts.mjs && node test-live.mjs && node test-stationxml.mjs && node test-fdsn.mjs && node test-attach.mjs"
   },
   "engines": {
     "node": ">=18"

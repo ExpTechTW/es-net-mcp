@@ -1,2 +1,7 @@
 /.npm-cache-tmp
 .env
+/mysql-fdsn
+daemon.log
+daemon.log.1
+daemon.cmd
+daemon-hidden.vbs

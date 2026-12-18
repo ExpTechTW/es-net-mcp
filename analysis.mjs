@@ -39,7 +39,7 @@ export const ANALYSIS_TOOLS = [
     order: { type: 'string', enum: ['asc', 'desc'], default: 'desc' },
   }),
   tool('check_data_quality', 'Check adjacent frame IDs, gaps, clock anomalies, sample rate, sensor errors and estimated coverage.', { ...range, ...cadence }),
-  tool('get_health_report', 'Historical device health based on status, sensor errors and data gaps.', { ...range, ...cadence }),
+  tool('get_health_report', 'Historical device health based on status, sensor errors and data gaps. Also returns structured dataGaps and sequenceAnomaly objects (metrics plus a boolean) so health alerts can watch those two warnings.', { ...range, ...cadence }),
   tool('get_noise_baseline', 'Estimate typical vector RMS and PGA percentiles from valid frames, optionally excluding large peaks.', {
     ...range, maxPga: { type: 'number', exclusiveMinimum: 0, description: 'Exclude frames with PGA above this value.' },
   }),
@@ -140,6 +140,20 @@ export const ANALYSIS_TOOLS = [
     limit: integer(2, 20, 10, 'How many of the most recent stored events to compare.'),
     bins: integer(4, 32, 8, 'Number of equal frequency bands used for the comparison.'),
     minSimilarity: { type: 'number', exclusiveMinimum: 0, default: 0.9, description: 'Cosine similarity at or above which two events count as alike.' },
+  }),
+  tool('get_latency_profile', 'Device clock offset and transport delay over the range: per-bucket mean/p50/p95/max of receive time minus device time, plus the drift of that offset per day.', {
+    ...range, ...cadence,
+    buckets: integer(2, 500, 48, 'Number of equal buckets the range is split into.'),
+  }),
+  tool('get_alert_load_forecast', 'How many alerts a threshold would have raised over the range once the cooldown is applied: triggered frames, alerts, suppressed repeats and a per-day breakdown.', {
+    ...range, ...cadence, threshold: trigger.threshold,
+    cooldownMs: integer(0, 3600000, 30000, 'Quiet time after an alert during which further triggers count as suppressed.'),
+    utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset for the per-day breakdown, default Taiwan UTC+8.'),
+  }),
+  tool('get_event_trend', 'Stored event candidates over time: how many per local day or week, with peak PGA, mean duration and mean triggered frames per bucket.', {
+    ...range,
+    interval: { type: 'string', enum: ['day', 'week'], default: 'day' },
+    utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset for day and week boundaries, default Taiwan UTC+8.'),
   }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
@@ -342,7 +356,7 @@ function scan(db, o, detect) {
   const q = {
     frameMs: o.frameMs, frames: 0, validFrames: 0, samples: 0, offlineFrames: 0, errorFrames: 0,
     emptyFrames: 0, duplicateFrames: 0, missingIds: 0, idRegressions: 0, missingIdFields: 0,
-    clockRegressions: 0, gapCount: 0, longestIntervalMs: null, gaps: [], firstAt: null, lastAt: null,
+    clockRegressions: 0, gapCount: 0, significantGapCount: 0, longestIntervalMs: null, gaps: [], firstAt: null, lastAt: null,
   };
   const events = [];
   const detector = detect && o.method === 'sta_lta' ? energyRatio(o.staFrames, o.ltaFrames) : null;
@@ -378,6 +392,10 @@ function scan(db, o, detect) {
       q.longestIntervalMs = Math.max(q.longestIntervalMs ?? 0, dt);
       if (dt > o.frameMs * 1.5) {
         q.gapCount++;
+        // Jitter around 750 ms on a 500 ms cadence is common; a gap that lasts
+        // at least 2 seconds (or four frames) is real data loss, and that is the
+        // signal a health alert should react to.
+        if (dt >= Math.max(2000, o.frameMs * 4)) q.significantGapCount++;
         if (q.gaps.length < 20) q.gaps.push({ from: iso(prev.recv_at), to: iso(t), intervalMs: dt });
       }
       if (deviceDt > 0 && deviceDt <= o.frameMs * 1.5 && (diff == null || diff === 1)) {
@@ -440,14 +458,30 @@ function health(db, o, q) {
   if (!status.rows) warnings.push('no_status');
   if (!q.validFrames) warnings.push('no_valid_frames');
   if (q.errorFrames || q.offlineFrames) warnings.push('sensor_fault');
-  if (q.gapCount || q.missingIds || q.estimatedCoveragePct < 95) warnings.push('data_gaps');
-  if (q.duplicateFrames || q.idRegressions || q.clockRegressions) warnings.push('sequence_anomaly');
+  const dataGaps = {
+    present: !!(q.significantGapCount || q.missingIds || q.estimatedCoveragePct < 95),
+    gapCount: q.gapCount ?? 0,
+    significantGapCount: q.significantGapCount ?? 0,
+    missingIds: q.missingIds ?? 0,
+    estimatedCoveragePct: q.estimatedCoveragePct ?? null,
+    longestIntervalMs: q.longestIntervalMs ?? null,
+    thresholdCoveragePct: 95,
+    significantGapThresholdMs: Math.max(2000, o.frameMs * 4),
+  };
+  const sequenceAnomaly = {
+    present: !!(q.duplicateFrames || q.idRegressions || q.clockRegressions),
+    duplicateFrames: q.duplicateFrames ?? 0,
+    idRegressions: q.idRegressions ?? 0,
+    clockRegressions: q.clockRegressions ?? 0,
+  };
+  if (dataGaps.present) warnings.push('data_gaps');
+  if (sequenceAnomaly.present) warnings.push('sequence_anomaly');
   if (status.uptimeDrops) warnings.push('possible_restart');
   if (status.minRssi != null && status.minRssi < -80) warnings.push('weak_wifi');
   if (status.minFreePct != null && status.minFreePct < 10) warnings.push('low_heap');
   if (status.maxCpu0 >= 95 || status.maxCpu1 >= 95) warnings.push('high_cpu');
   const level = !q.frames && !status.rows ? 'unknown' : warnings.length ? 'warning' : 'ok';
-  return { level, warnings, status, quality: q };
+  return { level, warnings, dataGaps, sequenceAnomaly, status, quality: q };
 }
 
 // --- frequency domain -----------------------------------------------------
@@ -1555,6 +1589,151 @@ function eventSimilarity(db, o) {
   };
 }
 
+function latencyProfile(db, o) {
+  const bucketMs = Math.max(1, Math.round((o.to - o.from) / o.buckets));
+  const bucket = `CAST((recv_at - ?) / ? AS INTEGER)`;
+  const rows = db.prepare(`WITH raw AS (
+      SELECT ${bucket} AS b, recv_at - ts AS ms FROM frames WHERE ${windowSql} AND ts IS NOT NULL
+    ), ranked AS (
+      SELECT b, ms, ROW_NUMBER() OVER (PARTITION BY b ORDER BY ms) AS pos, COUNT(*) OVER (PARTITION BY b) AS total FROM raw
+    ) SELECT b, COUNT(*) AS frames, AVG(ms) AS meanMs, MIN(ms) AS minMs, MAX(ms) AS maxMs,
+      MAX(CASE WHEN pos = CAST(total * 0.5 + 0.999999 AS INTEGER) THEN ms END) AS p50Ms,
+      MAX(CASE WHEN pos = CAST(total * 0.95 + 0.999999 AS INTEGER) THEN ms END) AS p95Ms
+    FROM ranked GROUP BY b ORDER BY b`).all(o.from, bucketMs, o.from, o.to);
+  const round = v => v == null || !Number.isFinite(v) ? null : +v.toPrecision(6);
+  const buckets = rows.map(r => ({
+    from: iso(o.from + r.b * bucketMs),
+    frames: r.frames,
+    meanMs: round(r.meanMs), p50Ms: round(r.p50Ms), p95Ms: round(r.p95Ms),
+    minMs: round(r.minMs), maxMs: round(r.maxMs),
+  }));
+  const clockAhead = db.prepare(`SELECT COUNT(*) AS c FROM frames WHERE ${windowSql} AND ts IS NOT NULL AND recv_at < ts`)
+    .get(o.from, o.to).c;
+  // A least-squares line through the bucket means shows whether the offset is
+  // stable transport delay or the device clock is walking away. Use the SQL
+  // bucket number as x, not the array index: a range with empty buckets would
+  // otherwise squeeze the missing time out of the slope.
+  let driftPerDay = null;
+  if (rows.length >= 2) {
+    const n = rows.length;
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (const r of rows) { sx += r.b; sy += r.meanMs; sxx += r.b * r.b; sxy += r.b * r.meanMs; }
+    const denom = n * sxx - sx * sx;
+    const slope = denom ? (n * sxy - sx * sy) / denom : 0;
+    // slope is ms per bucket and one bucket spans bucketMs, so a day holds
+    // 86400000 / bucketMs of them.
+    driftPerDay = round(slope * 86400000 / bucketMs);
+  }
+  const warnings = [];
+  if (!rows.length) warnings.push('no_frames');
+  if (clockAhead > 0) warnings.push('device_clock_ahead');
+  const p50s = buckets.map(b => b.p50Ms).filter(v => v != null).sort((a, b) => a - b);
+  const median = p50s.length ? p50s[Math.floor(p50s.length / 2)] : null;
+  return {
+    from: iso(o.from), to: iso(o.to), bucketCount: o.buckets, bucketMs,
+    frames: rows.reduce((s, r) => s + r.frames, 0),
+    medianOffsetMs: median, driftPerDayMs: driftPerDay, clockAheadFrames: clockAhead,
+    buckets, level: rows.length ? 'ok' : 'unknown', warnings,
+  };
+}
+
+function alertLoadForecast(db, o) {
+  const LIMIT = 20000;
+  const rows = db.prepare(`SELECT recv_at, pga FROM frames
+    WHERE ${windowSql} AND ${valid} AND pga >= ? ORDER BY recv_at, id LIMIT ?`)
+    .all(o.from, o.to, o.threshold, LIMIT + 1);
+  const truncated = rows.length > LIMIT;
+  const triggers = truncated ? rows.slice(0, LIMIT) : rows;
+  const totalFrames = db.prepare(`SELECT COUNT(*) AS c FROM frames WHERE ${windowSql} AND ${valid}`)
+    .get(o.from, o.to).c;
+  const shift = o.utcOffsetMinutes * 60000;
+  const day = new Map();
+  let alerts = 0, suppressed = 0, lastAlert = null, maxPga = null;
+  const intervals = [];
+  for (const r of triggers) {
+    if (maxPga == null || r.pga > maxPga) maxPga = r.pga;
+    const key = iso(r.recv_at + shift).slice(0, 10);
+    const entry = day.get(key) ?? { date: key, alerts: 0, suppressed: 0, maxPga: null };
+    day.set(key, entry);
+    if (entry.maxPga == null || r.pga > entry.maxPga) entry.maxPga = +r.pga.toPrecision(6);
+    if (lastAlert == null || r.recv_at - lastAlert >= o.cooldownMs) {
+      if (lastAlert != null) intervals.push(r.recv_at - lastAlert);
+      alerts++;
+      entry.alerts++;
+      lastAlert = r.recv_at;
+    } else {
+      suppressed++;
+      entry.suppressed++;
+    }
+  }
+  const spanDays = (o.to - o.from) / DAY;
+  intervals.sort((a, b) => a - b);
+  const warnings = [];
+  if (!totalFrames) warnings.push('no_frames');
+  else if (!alerts) warnings.push('no_triggers');
+  if (spanDays < 1) warnings.push('short_span');
+  if (truncated) warnings.push('truncated_scan');
+  return {
+    from: iso(o.from), to: iso(o.to), threshold: o.threshold, cooldownMs: o.cooldownMs,
+    utcOffsetMinutes: o.utcOffsetMinutes, frames: totalFrames,
+    triggeredFrames: triggers.length, alerts, suppressed,
+    triggeredSharePct: totalFrames ? +(100 * triggers.length / totalFrames).toFixed(3) : 0,
+    alertsPerDay: spanDays > 0 ? +(alerts / spanDays).toFixed(3) : null,
+    meanIntervalBetweenAlertsMs: intervals.length
+      ? Math.round(intervals.reduce((s, v) => s + v, 0) / intervals.length) : null,
+    medianIntervalBetweenAlertsMs: nearestRank(intervals, 0.5),
+    maxPga: maxPga == null ? null : +maxPga.toPrecision(6),
+    days: [...day.values()].sort((a, b) => a.date.localeCompare(b.date)),
+    level: !totalFrames ? 'unknown' : 'ok', warnings,
+  };
+}
+
+function eventTrend(db, o) {
+  let rows = null;
+  try {
+    rows = db.prepare(`SELECT start_at AS startAt, end_at AS endAt,
+        max_pga AS maxPga, triggered_frames AS triggeredFrames
+      FROM events WHERE start_at >= ? AND start_at < ? ORDER BY start_at`).all(o.from, o.to);
+  } catch { rows = null; }
+  if (!rows) return {
+    from: iso(o.from), to: iso(o.to), interval: o.interval, utcOffsetMinutes: o.utcOffsetMinutes,
+    total: 0, buckets: [], eventsPerDay: 0, busiest: null, level: 'unknown', warnings: ['no_events_table'],
+  };
+  const shift = o.utcOffsetMinutes * 60000;
+  const dayStart = ms => Math.floor((ms + shift) / DAY) * DAY - shift;
+  const weekStart = ms => dayStart(ms) - ((new Date(dayStart(ms) + shift).getUTCDay() + 6) % 7) * DAY;
+  const step = o.interval === 'week' ? 7 * DAY : DAY;
+  const map = new Map();
+  for (const r of rows) {
+    const from = o.interval === 'week' ? weekStart(r.startAt) : dayStart(r.startAt);
+    const entry = map.get(from) ?? { from, count: 0, maxPga: null, totalDuration: 0, totalTriggered: 0 };
+    map.set(from, entry);
+    entry.count++;
+    if (entry.maxPga == null || (r.maxPga != null && r.maxPga > entry.maxPga)) entry.maxPga = r.maxPga == null ? null : +r.maxPga.toPrecision(6);
+    entry.totalDuration += r.endAt - r.startAt;
+    entry.totalTriggered += r.triggeredFrames ?? 0;
+  }
+  const buckets = [...map.values()]
+    .sort((a, b) => a.from - b.from)
+    .map(e => ({
+      from: iso(e.from), to: iso(e.from + step), count: e.count,
+      maxPga: e.maxPga,
+      meanDurationMs: e.count ? Math.round(e.totalDuration / e.count) : null,
+      meanTriggeredFrames: e.count ? +(e.totalTriggered / e.count).toPrecision(6) : null,
+    }));
+  const busiest = buckets.reduce((best, b) => (!best || b.count > best.count ? b : best), null);
+  const spanDays = (o.to - o.from) / DAY;
+  const warnings = [];
+  if (!rows.length) warnings.push('no_events');
+  else if (rows.length < 3) warnings.push('few_events');
+  return {
+    from: iso(o.from), to: iso(o.to), interval: o.interval, utcOffsetMinutes: o.utcOffsetMinutes,
+    total: rows.length, buckets, eventsPerDay: spanDays > 0 ? +(rows.length / spanDays).toFixed(3) : null,
+    busiest: busiest ? { from: busiest.from, count: busiest.count } : null,
+    level: rows.length ? 'ok' : 'unknown', warnings,
+  };
+}
+
 const EARTH_RADIUS_KM = 6371;
 const P_VELOCITY_KMS = 6.5;
 const S_VELOCITY_KMS = 3.5;
@@ -1697,6 +1876,9 @@ export function analyze(db, name, o) {
     case 'get_noise_spectrum_pdf': return { ...bounds, ...noiseSpectrumPdf(db, o) };
     case 'get_data_presence_map': return { ...bounds, ...dataPresenceMap(db, o) };
     case 'get_event_similarity': return { ...bounds, ...eventSimilarity(db, o) };
+    case 'get_latency_profile': return { ...bounds, ...latencyProfile(db, o) };
+    case 'get_alert_load_forecast': return { ...bounds, ...alertLoadForecast(db, o) };
+    case 'get_event_trend': return { ...bounds, ...eventTrend(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

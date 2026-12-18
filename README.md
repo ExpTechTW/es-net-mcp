@@ -226,7 +226,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `export_history` | 把歷史匯出成 CSV、JSONL 或 **miniSEED** 檔，回傳 `path`、`rows`、`bytes`。未指定 `path` 時寫入系統暫存目錄 |
 | `export_mseed` | 匯出三軸 **miniSEED v2.4**。站碼取裝置 ID 末五碼，頻道為 `ES.<站碼>.00.SNZ/SNN/SNE`，回傳 `records`、`samples`、`channels` |
 | `export_stationxml` | 產生 **FDSN StationXML 1.1**：經緯度取自公開測站表（可用 `latitude`／`longitude` 覆寫），站碼取裝置 ID 末五碼，三軸含方位角／傾角與儀器靈敏度，回傳檔案 `path`、`station`、`latitude`、`longitude`、`seedlink` |
-| `get_db_stats` | 資料庫狀態：引擎、檔案路徑與大小、幀數、首/末幀時間、狀態列數、保留天數 |
+| `get_db_stats` | 資料庫狀態：引擎、檔案路徑與大小、幀數、首/末幀時間、狀態列數、保留天數。幀數由 SQLite `meta` 計數器維護，避免每次呼叫都對大表做 `COUNT(*)` |
 | `get_identity` | 讀 opt-in 的身分紀錄（SSID/BSSID/IP/gateway/DNS/hostname/chipId…）；未開啟時回報如何啟用 |
 | `get_history_stats` | 有效幀數、樣本數、PGA 最小／平均／最大值、P50／P95／P99、峰值時間、震度分布、達 `threshold` 的幀數與估計覆蓋率 |
 | `get_history_trend` | 從 `from` 起按 `interval` 分組，支援 `minute`、`hour`（預設）、`day`。僅列有有效資料的時段，查詢範圍最多 2,000 個區間 |
@@ -245,6 +245,10 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_alert_status` | 目前規則、累計觸發／被冷卻抑制次數、通知與 webhook 成功失敗計數、自動捕捉次數與 `lastCapture`、最後一次警報時間 |
 | `list_alerts` | 伺服器啟動後觸發的警報，最新在前，`limit`／`offset` 分頁 |
 | `clear_alerts` | 清掉已記錄的警報（規則與累計計數保留） |
+| `set_health_alert_rule` | 設定滾動健康警報：每隔 `intervalMs`（預設 5 分鐘）對最近 `windowMs`（預設 15 分鐘）執行一次 `get_health_report`，命中 `warnings`（預設 `data_gaps`、`sequence_anomaly`）就發出一次通知；`cooldownMs` 預設 10 分鐘 |
+| `get_health_alert_status` | 目前健康警報規則、計時器狀態、最近一次檢查結果、累計檢查／警報／抑制／通知／webhook 次數 |
+| `list_health_alerts` | 伺服器啟動後觸發的健康警報，最新在前，`limit`／`offset` 分頁 |
+| `clear_health_alerts` | 清掉已記錄的健康警報（規則與累計計數保留） |
 | `compare_periods` | 同一組參數比較兩個等長時段：幀數、樣本數、PGA／合成 RMS 分位數、峰值時間、強度與觸發幀數，附 `delta` 與 `level`（`louder`／`quieter`／`similar`） |
 | `get_adaptive_threshold` | 由區間內的背景推估建議警報門檻（分位數 × `margin`；背景太平時改用 `p50 + margin × (p95 − p50)`），並估算建議與現行門檻各會觸發幾幀 |
 | `get_signal_quality` | 逐軸訊號品質：卡住的區段、飽和裁切、線性漂移與死軸，回報旗標、發生時間與漂移率 |
@@ -394,6 +398,10 @@ c.get_waveforms("ES", "686D0", "00", "SNZ",  # dataselect：miniSEED 波形
 webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器不需要任何對外連線。
 
 `capture: true` 時，警報會額外在觸發處前後各留一段（`capturePreMs`／`capturePostMs`）自動存成事件：等到後段視窗的幀都寫進資料庫後，才用與 `save_events` 相同的偵測器掃描並存入 `events` 表。一次連續觸發只做一次捕捉（同一個冷卻期間內不重複），結果記在 `counts.captures`／`counts.captured`／`counts.captureErrors` 與 `lastCapture`。這件事需要啟用 SQLite，停用時會記錄成 `captureErrors`。擷取視窗用主機接收時間，所以裝置時鐘偏移不影響。
+
+**健康告警**
+
+`set_health_alert_rule` 是慢速訊號的警報，與逐幀的 PGA 警報分開：它每隔 `intervalMs` 呼叫一次 `get_health_report`（預設看最近 15 分鐘），若回傳的 `warnings` 包含規則指定的代碼（預設 `data_gaps` 與 `sequence_anomaly`）就發出 `notifications/message`（`data.type: health_alert`），有 `webhookUrl` 時再 POST 同一份 JSON。`cooldownMs` 內的重複命中會累計到 `counts.suppressed`；`set_health_alert_rule` 的 `checkNow:true` 可立即檢查一次，`clear:true` 則移除規則。`get_health_report` 另外提供結構化的 `dataGaps` 與 `sequenceAnomaly` 物件（含 `present` 與各項計數），告警與客戶端不必再從 `warnings` 陣列猜原因。
 
 **容量與可用性**
 
