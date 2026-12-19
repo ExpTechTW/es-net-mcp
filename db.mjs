@@ -57,6 +57,14 @@ CREATE TABLE IF NOT EXISTS net_log (
   hostname  TEXT, chip_id TEXT, model TEXT, fw TEXT
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS gap_log (
+  id INTEGER PRIMARY KEY,
+  at_ms INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  missing_ids INTEGER NOT NULL,
+  details TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_gap_log_at ON gap_log(at_ms);
 `;
 
 // Saved vibration candidates. Kept separate from SCHEMA because it references
@@ -303,6 +311,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     const stInsertIdentity = db.prepare(`INSERT OR REPLACE INTO net_log
       (ts, ssid, bssid, ip, gateway, netmask, dns, auth, phy, tx_dbm, disconnects, last_reason, hostname, chip_id, model, fw)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    const stInsertGap = db.prepare('INSERT INTO gap_log(at_ms,kind,missing_ids,details) VALUES (?,?,?,?)');
     const stInsertEvent = db.prepare(`INSERT INTO events
       (start_at, end_at, last_triggered_at, first_row_id, last_row_id, detector, triggered_frames,
        max_pga, peak_at, max_intensity, max_ratio, saved_at)
@@ -348,14 +357,20 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     let lastFlush = 0;
     let closed = false;
 
-    const flush = () => {
-      if (!queue.length || closed) return 0;
-      const batch = queue;
-      queue = [];
-      const nextFrameCount = frameCount == null ? null : frameCount + batch.length;
-      db.exec("BEGIN");
+    // One transaction per worker message. A failed transaction must propagate
+    // to the queue owner, which retains the batch until COMMIT succeeds.
+    const writeBatch = (records) => {
+      if (closed) throw new Error('database closed');
+      let added = 0;
+      db.exec('BEGIN IMMEDIATE');
       try {
-        for (const d of batch) {
+        for (const { frame: d, status, info, atMs, gap } of records) {
+          if (gap) stInsertGap.run(gap.atMs, gap.kind, gap.missingIds ?? 0, JSON.stringify(gap));
+          if (status) {
+            writeStatus(status, atMs);
+            if (identity) writeIdentity(status, info, atMs);
+          }
+          if (!d) continue;
           const s = frameStats(d);
           stInsertFrame.run(
             d.ts ?? d.receivedAt ?? Date.now(),
@@ -371,30 +386,44 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
             d.sensorError ? 1 : 0,
             s.n ? packWave(d) : null,
           );
+          added++;
         }
-        // Keep the cached count and the rows in the same transaction, so a
-        // crash cannot leave stats believing in rows that were rolled back.
-        if (nextFrameCount != null) stMetaSet.run('frame_count', String(nextFrameCount));
+        if (added && frameCount != null) stMetaSet.run('frame_count', String(frameCount + added));
         db.exec("COMMIT");
       } catch (e) {
         try { db.exec("ROLLBACK"); } catch { /* ignore */ }
-        say(`[db] insert failed: ${e && e.message || e}`);
-        return 0;
+        throw e;
       }
-      if (nextFrameCount != null) frameCount = nextFrameCount;
+      if (frameCount != null) frameCount += added;
       lastFlush = Date.now();
-      return batch.length;
+      return added;
+    };
+
+    const flush = () => {
+      if (!queue.length || closed) return 0;
+      const written = writeBatch(queue);
+      queue = [];
+      return written;
     };
 
     const prune = (days = retentionDays) => {
       if (!days || days <= 0) return 0;
       const cutoff = Date.now() - days * 86400000;
-      const r1 = db.prepare("DELETE FROM frames WHERE recv_at < ?").run(cutoff);
-      const r2 = db.prepare("DELETE FROM status_log WHERE ts < ?").run(cutoff);
-      let r3 = { changes: 0 };
-      try { r3 = db.prepare("DELETE FROM net_log WHERE ts < ?").run(cutoff); } catch { /* table may not exist yet */ }
-      if (frameCount != null) rememberFrameCount(Math.max(0, frameCount - Number(r1.changes || 0)));
-      return Number(r1.changes || 0) + Number(r2.changes || 0) + Number(r3.changes || 0);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const removed = Number(db.prepare('DELETE FROM frames WHERE recv_at < ?').run(cutoff).changes);
+        const status = db.prepare('DELETE FROM status_log WHERE ts < ?').run(cutoff);
+        const net = db.prepare('DELETE FROM net_log WHERE ts < ?').run(cutoff);
+        const gaps = db.prepare('DELETE FROM gap_log WHERE at_ms < ?').run(cutoff);
+        const next = frameCount == null ? null : Math.max(0, frameCount - removed);
+        if (removed && next != null) stMetaSet.run('frame_count', String(next));
+        db.exec('COMMIT');
+        frameCount = next;
+        return removed + Number(status.changes) + Number(net.changes) + Number(gaps.changes);
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch { /* original failure wins */ }
+        throw error;
+      }
     };
 
     let pruned = 0;
@@ -427,8 +456,8 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       flush();
       const lim = Math.min(Math.max(Number(limit) || 5000, 1), 5000);
       return db.prepare(`SELECT id, recv_at, n FROM frames
-        WHERE recv_at >= ? AND recv_at <= ? ORDER BY recv_at, id LIMIT ?`)
-        .all(after == null ? fromMs : after.recvAt, toMs, lim);
+        WHERE (recv_at,id) > (?,?) AND recv_at <= ? ORDER BY recv_at, id LIMIT ?`)
+        .all(after?.recvAt ?? fromMs, after?.id ?? 0, toMs, lim);
     };
 
     // Preserve every point and peak without loading the waveform BLOBs.
@@ -441,7 +470,8 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     const stats = () => {
       flush();
       const one = (sql, ...p) => db.prepare(sql).get(...p);
-      const f = one("SELECT MIN(recv_at) AS a, MAX(recv_at) AS b FROM frames");
+      // Separate seeks let SQLite take each edge of ix_frames_recv directly.
+      const f = one('SELECT (SELECT MIN(recv_at) FROM frames) AS a, (SELECT MAX(recv_at) FROM frames) AS b');
       let frames = frameCount;
       if (frames == null) {
         try { frames = Number(one("SELECT COUNT(*) AS c FROM frames").c || 0); rememberFrameCount(frames); }
@@ -457,8 +487,8 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       return {
         enabled: true, engine: "sqlite (node:sqlite)", path: file, bytes, walBytes, shmBytes, totalBytes: bytes + walBytes + shmBytes,
         frames,
-        firstFrameAt: f.a ? new Date(f.a).toISOString() : null,
-        lastFrameAt: f.b ? new Date(f.b).toISOString() : null,
+        firstFrameAt: f.a != null ? new Date(f.a).toISOString() : null,
+        lastFrameAt: f.b != null ? new Date(f.b).toISOString() : null,
         statusRows: Number(s.c || 0),
         retentionDays,
         pending: queue.length,
@@ -486,16 +516,14 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
 
     const insertFrame = (d) => {
       if (closed || !d) return;
-      queue.push(d);
+      queue.push({ frame: d });
       if (queue.length >= 64 || Date.now() - lastFlush > 500) flush();
     };
 
-    const insertStatus = (st) => {
-      if (closed || !st) return;
-      try {
+    function writeStatus(st, receivedAt) {
         const hd = st.heapDetail || {}, g = st.level?.gravity || null;
         stInsertStatus.run(
-          Math.floor(Date.now() / 60000) * 60000,
+          Math.floor(receivedAt / 60000) * 60000,
           st.uptimeS ?? null,
           st.heap?.free ?? null, st.heap?.min ?? null, st.heap?.total ?? null,
           st.wifi?.rssi ?? null,
@@ -506,7 +534,24 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
           g?.[0] ?? null, g?.[1] ?? null, g?.[2] ?? null,
           st.level?.leveled == null ? null : (st.level.leveled ? 1 : 0),
         );
-      } catch (e) { say(`[db] status insert failed: ${e && e.message || e}`); }
+    }
+    const insertStatus = (st) => {
+      if (!closed && st) writeStatus(st, Date.now());
+    };
+
+    const gapDiagnostics = ({ from, to, kind, limit, offset }) => {
+      const where = `at_ms >= ? AND at_ms < ?${kind ? ' AND kind = ?' : ''}`;
+      const args = kind ? [from, to, kind] : [from, to];
+      const groups = db.prepare(`SELECT kind, COUNT(*) AS n, SUM(missing_ids) AS missing
+        FROM gap_log WHERE ${where} GROUP BY kind`).all(...args);
+      const rows = db.prepare(`SELECT details FROM gap_log WHERE ${where}
+        ORDER BY at_ms DESC, id DESC LIMIT ? OFFSET ?`).all(...args, limit, offset);
+      return {
+        total: groups.reduce((n, g) => n + g.n, 0),
+        counts: Object.fromEntries(groups.map(g => [g.kind, g.n])),
+        missingIds: groups.reduce((n, g) => n + g.missing, 0),
+        records: rows.map(r => JSON.parse(r.details)),
+      };
     };
 
     // Opt-in: only written when the user explicitly enables identity logging.
@@ -633,21 +678,21 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       };
     };
 
-    const insertIdentity = (st, info) => {
-      if (closed || !st) return;
-      const minute = Math.floor(Date.now() / 60000) * 60000;
+    function writeIdentity(st, info, receivedAt) {
+      const minute = Math.floor(receivedAt / 60000) * 60000;
       const n = st.net || {};
       const w = st.wifi || {};
-      try {
-        stInsertIdentity.run(
+      stInsertIdentity.run(
           minute,
           w.ssid ?? null, w.bssid ?? null, w.ip ?? null,
           n.gateway ?? null, n.netmask ?? null, n.dns ?? null,
           n.auth ?? null, n.phy ?? null, n.txPowerDbm ?? null,
           n.disconnects ?? null, n.lastReason ?? null,
           info?.hostname ?? null, info?.chipId ?? null, info?.model ?? null, info?.fw ?? null,
-        );
-      } catch (e) { say(`[db] identity insert failed: ${e && e.message || e}`); }
+      );
+    }
+    const insertIdentity = (st, info) => {
+      if (identity && !closed && st) writeIdentity(st, info, Date.now());
     };
 
     // Analysis runs on reused worker threads, each with its own read-only reader.
@@ -752,6 +797,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     return {
       enabled: true, path: file, engine: "sqlite (node:sqlite)",
       identity: !!identity,
+      writeBatch, gapDiagnostics,
       insertFrame, insertStatus, insertIdentity, latestIdentity, flush, query, scanExtents, stats, prune, trendPoints,
       insertEvents, listEvents, getEvent, replayEvent,
       pruneEvents,

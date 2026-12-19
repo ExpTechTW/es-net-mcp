@@ -23,11 +23,14 @@ import fs from "node:fs";
 import os from "node:os";
 import http from "node:http";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { decodeFrame, intensityBucket, redact, maskId, maskIp } from "./decode.mjs";
+import { Worker } from 'node:worker_threads';
+import { intensityBucket, redact, maskId, maskIp } from "./decode.mjs";
+import { LiveBuffer, gapTool, queryGaps } from './live-buffer.mjs';
+import { openAsyncStore, HISTORY_MS, FRAME_MS, HISTORY_CAP as DEFAULT_CAP } from './async-store.mjs';
 import { buildDashboard, waveStats as waveStatsLocal, intensityHistory as intensityHistoryLocal, authLabel, phyLabel, reasonLabel, rssiLevel, taskStateLabel, transportLabel } from "./dashboard.mjs";
-import { openStoreSafe, defaultDbPath } from "./db.mjs";
+import { defaultDbPath } from "./db.mjs";
 import { ANALYSIS_TOOLS } from './analysis.mjs';
-import { EVENT_TOOLS, callEventTool, saveEvents } from './events.mjs';
+import { EVENT_TOOLS } from './events.mjs';
 import { ALERT_TOOLS, createAlerts } from './alerts.mjs';
 import { HEALTH_ALERT_TOOLS, createHealthAlerts } from './health-alerts.mjs';
 import { loadConfig, validateArgs } from './config.mjs';
@@ -102,8 +105,9 @@ function parseArgs(argv) {
 const CLI = parseArgs(process.argv.slice(2));
 // --help / --version must not touch stdout JSON-RPC stream: print to stderr and exit before connecting.
 if (CLI.help || CLI.h) {
-  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 2000)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --analysis-workers <n>   Parallel analysis readers, 1-8 (env ES_NET_ANALYSIS_WORKERS, default 2)\n  --analysis-timeout-ms <n> One analysis call fails after this many ms instead of hanging (env ES_NET_ANALYSIS_TIMEOUT_MS, default 60000)\n  --fdsn-max-frames <n>    FDSN dataselect guard: max frames per channel window (env ES_NET_FDSN_MAX_FRAMES, default 1000000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --mcp-port <n>           Serve the MCP JSON-RPC over HTTP on 127.0.0.1:<n> (env ES_NET_MCP_PORT; 0 = off)\n  --attach <url>           Forward stdio JSON-RPC to a running daemon's --mcp-port (env ES_NET_ATTACH)\n  --log-ts / --no-log-ts   Prefix every stderr line with a local timestamp (env ES_NET_LOG_TS, default on)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, export_stationxml, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
+  process.stderr.write(`es-net-mcp ${VERSION} (ES-Net MCP server, stdio)\n\nUsage:\n  es-net-mcp [--ip <DEVICE_IP>] [--url <URL>] [--no-redact] [--db <FILE>] [--no-db]\n  npx es-net-mcp [--ip <DEVICE_IP>]\n  node server.mjs [--ip <DEVICE_IP>]\n\nOptions:\n  --ip <host[:port]>       Direct IP first, es-net.local fallback (env ES_NET_IP)\n  --url <url>              Full/base URL, /events auto-appended (env ES_NET_URL)\n  --redact                 Mask MAC/SSID/IP/hostname/chipId/bootId/sha in output (default)\n  --no-redact              Output raw values (env ES_NET_REDACT=0)\n  --db <file>              Local SQLite history file (env ES_NET_DB; default: ${defaultDbPath()})\n  --no-db                  Disable local persistence (env ES_NET_DB=off)\n  --db-retention-days <n>  Prune history older than n days, 0 = keep forever (default 7)\n  --history-cap <n>        In-memory frames kept for live tools/windows (env ES_NET_HISTORY_CAP, default 3600 = 30 min at 2 fps)\n  --stall-ms <n>           Reconnect when a connected stream stays silent this long (env ES_NET_STALL_MS, default 20000)\n  --analysis-workers <n>   Parallel analysis readers, 1-8 (env ES_NET_ANALYSIS_WORKERS, default 2)\n  --analysis-timeout-ms <n> One analysis call fails after this many ms instead of hanging (env ES_NET_ANALYSIS_TIMEOUT_MS, default 60000)\n  --fdsn-max-frames <n>    FDSN dataselect guard: max frames per channel window (env ES_NET_FDSN_MAX_FRAMES, default 1000000)\n  --db-identity            Opt-in: also log SSID/BSSID/IP/MAC/hostname per minute (env ES_NET_DB_IDENTITY=1)\n  --no-db-identity         Keep identifiers out of the database (default)\n  --mcp-port <n>           Serve the MCP JSON-RPC over HTTP on 127.0.0.1:<n> (env ES_NET_MCP_PORT; 0 = off)\n  --attach <url>           Forward stdio JSON-RPC to a running daemon's --mcp-port (env ES_NET_ATTACH)\n  --log-ts / --no-log-ts   Prefix every stderr line with a local timestamp (env ES_NET_LOG_TS, default on)\n  --help, -h               This help\n  --version, -v            Version\n\nTools: get_device_info, get_device_status, get_latest_samples, get_sample_window,\n       stream_samples, get_connection_status, get_dashboard, query_history,\n       export_history, export_mseed, export_stationxml, get_db_stats, get_identity, get_device_settings, list_devices,\n       set_device_settings\n`);
 process.stderr.write(`Analysis: ${ANALYSIS_TOOLS.map(t => t.name).join(', ')}\n`);
+process.stderr.write(`Recording diagnostics: ${gapTool.name}\n`);
 process.stderr.write(`Events: ${EVENT_TOOLS.map(t => t.name).join(', ')}\n`);
 process.stderr.write(`Alerts: ${[...ALERT_TOOLS, ...HEALTH_ALERT_TOOLS].map(t => t.name).join(', ')}\n`);
   process.stderr.write('--config <file>  JSON settings (CLI > environment > file)\n');
@@ -252,9 +256,12 @@ const ANALYSIS_TIMEOUT_MS = (() => {
   const n = Number(raw);
   return Number.isSafeInteger(n) && n >= 1000 && n <= 600000 ? n : 60000;
 })();
+const diagnostics = new LiveBuffer(1000, HISTORY_MS);
+const rememberGap = gap => diagnostics.push(gap, gap.atMs);
 const store = DB_OFF
   ? { enabled: false, reason: "disabled (--no-db / ES_NET_DB=off)" }
-  : openStoreSafe({
+  : await openAsyncStore({
+      onDiagnostic: rememberGap,
       dbPath: DB_ARG || defaultDbPath(),
       retentionDays: DB_RETENTION_DAYS,
       identity: DB_IDENTITY,
@@ -330,7 +337,7 @@ async function fdsnStationContext({ maxAgeMs = 60000 } = {}) {
   try { host = new URL(state.activeUrl || DEVICE_URLS[0]).hostname; } catch { host = null; }
   // The station epoch starts where the stored history starts, so the text and
   // XML views agree on when this station's data begins.
-  const firstFrameAt = store.enabled ? store.stats().firstFrameAt : null;
+  const firstFrameAt = store.enabled ? (await store.stats()).firstFrameAt : null;
   const startMs = firstFrameAt ? Date.parse(firstFrameAt) : Date.now();
   const value = {
     deviceId, station, tableRow, latitude, longitude, host,
@@ -349,7 +356,7 @@ let availabilityCache = { key: null, at: 0, value: null };
 
 async function fdsnAvailability({ fromMs, toMs }) {
   if (!store.enabled) throw new Error("local database disabled");
-  const stats = store.stats();
+  const stats = await store.stats();
   const coverFrom = fromMs ?? (stats.firstFrameAt ? Date.parse(stats.firstFrameAt) : null);
   const coverTo = toMs ?? (stats.lastFrameAt ? Date.parse(stats.lastFrameAt) : null);
   if (coverFrom == null || coverTo == null) return { spans: [], fromMs: Date.now() - 60000, toMs: Date.now() };
@@ -366,11 +373,8 @@ async function fdsnAvailability({ fromMs, toMs }) {
   let cursor = null;
   const pageSize = 5000;
   for (;;) {
-    const rows = store.scanExtents({ fromMs: coverFrom, toMs: coverTo + 1, after: cursor, limit: pageSize });
+    const rows = await store.scanExtents({ fromMs: coverFrom, toMs: coverTo + 1, after: cursor, limit: pageSize });
     for (const row of rows) {
-      // The page starts at the cursor timestamp, so the boundary millisecond can
-      // repeat rows the previous page already counted.
-      if (cursor && row.recv_at === cursor.recvAt && row.id <= cursor.id) continue;
       const start = row.recv_at;
       const end = start + (row.n || 0) * frameMs;
       if (open == null) open = { startMs: start, endMs: end };
@@ -380,9 +384,6 @@ async function fdsnAvailability({ fromMs, toMs }) {
     if (rows.length < pageSize) break;
     const last = rows[rows.length - 1];
     cursor = { recvAt: last.recv_at, id: last.id };
-    // node:sqlite is synchronous; yield between pages so HTTP, MCP and the
-    // frame receiver are not starved by one long scan.
-    await new Promise((resolve) => setImmediate(resolve));
   }
   if (open) spans.push(open);
   const value = { spans, fromMs: coverFrom, toMs: coverTo };
@@ -397,7 +398,7 @@ async function fdsnFrames({ fromMs, toMs, limit }) {
   const frames = [];
   let truncated = false;
   for (let offset = 0; offset < cap; offset += pageSize) {
-    const rows = store.query({ fromMs, toMs: toMs + 1, order: "asc", includeWaveform: true, limit: pageSize, offset });
+    const rows = await store.query({ fromMs, toMs: toMs + 1, order: "asc", includeWaveform: true, limit: pageSize, offset });
     frames.push(...rows);
     if (frames.length >= cap) { truncated = true; break; }
     if (rows.length < pageSize) break;
@@ -489,7 +490,7 @@ async function runCapture() {
   const to = alert.atMs + rule.capturePostMs;
   if (!store.enabled) { alerts.recordCapture({ from, to, error: storeDisabled().reason }); return; }
   try {
-    const saved = await saveEvents(store, { from, to, threshold: rule.threshold });
+    const saved = await store.event('save_events', { from, to, threshold: rule.threshold });
     alerts.recordCapture({ from, to, count: saved.count, saved: saved.saved, existing: saved.existing });
   } catch (e) {
     alerts.recordCapture({ from, to, error: (e && e.message) || String(e) });
@@ -499,7 +500,6 @@ async function runCapture() {
 // ---------------- SSE client ----------------
 const state = {
   connected: false,
-  shuttingDown: false,
   lastError: null,
   bootId: null,
   info: null,
@@ -508,25 +508,20 @@ const state = {
   latestData: null,    // decoded data frame
   latestDataAt: null,
   lastByteAt: null,    // Date.now() of the last SSE chunk (stall watchdog)
-  history: [],         // decoded data frames (ring, capped)
-  dataSeq: 0,          // monotonic unique-frame counter (ring index wraps, this does not)
-  recentKeys: new Set(), // recent device boot, timestamp and frame id combinations
-  resumeCursors: new Map(),
-  resume: { requests: 0, recoveredFrames: 0, skippedIds: 0, bootChanges: 0, requestedAfter: null, advertisedRange: null },
+  resume: { requests: 0, recoveredFrames: 0, skippedIds: 0, bootChanges: 0, requestedAfter: null, advertisedRange: null, lastFrameId: null },
   stalls: 0,
   counts: { info: 0, status: 0, data: 0, errors: 0, duplicates: 0 },
-  abort: null,
   collectors: new Set(),
   urlIndex: 0,
   activeUrl: null,
-  urls: DEVICE_URLS,
   stream: { reconnects: 0, bytesTotal: 0, bytesPerSec: null, connectedAt: null },
 };
 const HISTORY_CAP = (() => {
   const raw = CLI["history-cap"] ?? process.env.ES_NET_HISTORY_CAP ?? config['history-cap'];
   const n = Number(raw);
-  return raw != null && raw !== "" && Number.isFinite(n) && n >= 1 ? Math.floor(n) : 2000;
+  return Number.isSafeInteger(n) && n >= 1 && n <= 1000000 ? n : DEFAULT_CAP;
 })();
+const history = new LiveBuffer(HISTORY_CAP, HISTORY_MS);
 // A stream can stay open while the device stops sending: reconnect instead of waiting forever.
 const STALL_MS = (() => {
   const raw = CLI["stall-ms"] ?? process.env.ES_NET_STALL_MS ?? config['stall-ms'];
@@ -552,194 +547,39 @@ function collectFrames(want, timeoutMs) {
   });
 }
 
-function noteError(scope, err) {
-  state.counts.errors++;
-  state.lastError = `${scope}: ${err && err.message ? err.message : String(err)}`;
-  process.stderr.write(`[es-net-mcp] ${state.lastError}\n`);
-}
-
-function frameId(value) {
-  const id = /^\d+$/.test(value ?? '') ? Number(value) : NaN;
-  return Number.isSafeInteger(id) ? id : null;
-}
-
-function beginResume(url) {
-  const saved = state.resumeCursors.get(url);
-  const requestedAfter = saved?.lastFrameId ?? null;
-  const requestUrl = new URL(url);
-  if (requestedAfter !== null) {
-    requestUrl.searchParams.set('last', requestedAfter);
-    state.resume.requests++;
+// Keep the live view and notify clients without waiting for a database lock.
+function receive({ state: snapshot, opened, frame, gap, error, endpoint, atMs }) {
+  Object.assign(state, snapshot);
+  state.activeUrl = DEVICE_URLS[state.activeIndex] ?? null;
+  if (opened) {
+    state.lastError = null;
+    process.stderr.write(`[es-net-mcp] connected to ${displayUrl(state.activeUrl)}\n`);
   }
-  state.resume.requestedAfter = requestedAfter;
-  state.resume.advertisedRange = null;
-  // A connection without a ": boot" comment is not evidence of a reboot, so the
-  // cursor from the previous connection is kept until a new boot id says otherwise.
-  return { url, requestUrl, requestedAfter, requestedBoot: saved?.boot ?? null, cursor: saved ?? null, hasData: false };
-}
-
-function resumeComment(session, line) {
-  const boot = /^:\s*boot\s+([\w-]{1,128})\s*$/.exec(line);
-  if (boot) {
-    const previous = state.resumeCursors.get(session.url);
-    if (previous?.boot === boot[1]) {
-      session.cursor = previous;
-    } else {
-      if (previous?.boot != null) {
-        state.resume.bootChanges++;
-        state.resume.advertisedRange = null;
-      }
-      // Keep the id continuity when the first boot id arrives after data already
-      // flowed without one; only a real boot change starts the cursor over.
-      session.cursor = { boot: boot[1], lastFrameId: previous?.boot == null ? previous?.lastFrameId ?? null : null };
-      state.resumeCursors.set(session.url, session.cursor);
-    }
-    return;
+  if (error) {
+    state.lastError = endpoint == null ? error : `connection ${displayUrl(DEVICE_URLS[endpoint])}: ${error}`;
+    process.stderr.write(`[es-net-mcp] ${state.lastError}\n`);
   }
-  const replay = /^:\s*replay\s+(\d+)-(\d+)\s*$/.exec(line);
-  if (!replay || session.requestedAfter === null || session.requestedBoot === null
-    || session.cursor?.boot !== session.requestedBoot) return;
-  const from = frameId(replay[1]), to = frameId(replay[2]);
-  if (from !== null && to !== null && from <= to && to > session.requestedAfter) {
-    state.resume.advertisedRange = { from: Math.max(from, session.requestedAfter + 1), to };
+  if (gap) {
+    gap.pendingFrames = store.writerStatus?.().pendingFrames ?? 0;
+    gap.dispatchLagMs = Math.max(0, Date.now() - gap.atMs);
+    rememberGap(gap);
   }
-}
-
-function acceptResumeFrame(session, id) {
-  if (id === null) return;
-  const cursor = session.cursor ??= { boot: null, lastFrameId: null };
-  if (!state.resumeCursors.has(session.url)) state.resumeCursors.set(session.url, cursor);
-  const last = cursor.lastFrameId;
-  if (last !== null && id <= last) return;
-  session.hasData = true;
-  if (last !== null) state.resume.skippedIds += id - last - 1;
-  cursor.lastFrameId = id;
-  const replay = state.resume.advertisedRange;
-  if (replay && id >= replay.from && id <= replay.to) state.resume.recoveredFrames++;
-}
-
-function handleFrame(eventName, id, dataB64, session) {
-  let bytes;
-  try { bytes = Buffer.from(dataB64, "base64"); } catch (e) { noteError("base64", e); return; }
-  try {
-    const decoded = decodeFrame(bytes);
-    if (decoded.kind === "info") {
-      state.info = decoded; state.bootId = decoded.bootId; state.counts.info++;
-      if (store.enabled && store.identity) store.insertIdentity(state.status, decoded);
-    } else if (decoded.kind === "status") {
-      state.status = decoded; state.statusAt = Date.now(); state.counts.status++;
-      if (store.enabled) store.insertStatus(decoded);
-      if (store.enabled && store.identity) store.insertIdentity(decoded, state.info);
-    } else if (decoded.kind === "data") {
-      decoded.frameId = frameId(id);
-      decoded.receivedAt = Date.now();
-      // After a reconnect the device replays its backlog; keep each frame once.
-      const key = decoded.frameId == null ? null : `${session.cursor?.boot ?? ''}|${decoded.ts}|${decoded.frameId}`;
-      if (key) {
-        if (state.recentKeys.has(key)) { state.counts.duplicates++; return; }
-        state.recentKeys.add(key);
-        if (state.recentKeys.size > 512) state.recentKeys.delete(state.recentKeys.values().next().value);
-      }
-      decoded.seq = ++state.dataSeq;
-      state.latestData = decoded; state.latestDataAt = decoded.receivedAt; state.counts.data++;
-      state.history.push(decoded);
-      for (const accept of state.collectors) accept(decoded);
-      if (state.history.length > HISTORY_CAP) state.history.splice(0, state.history.length - HISTORY_CAP);
-      if (store.enabled) store.insertFrame(decoded);
-      acceptResumeFrame(session, decoded.frameId);
-      alerts.observe(decoded);
-    }
-  } catch (e) {
-    noteError(`decode ${eventName}#${id}`, e);
-  }
-}
-
-async function connectLoop() {
-  while (!state.shuttingDown) {
-    const ctrl = new AbortController();
-    state.abort = ctrl;
-    let stalled = false;
-    const watchdog = setTimeout(() => {
-      state.stalls++;
-      stalled = true;
-      ctrl.abort();
-    }, STALL_MS);
-    const url = DEVICE_URLS[state.urlIndex % DEVICE_URLS.length];
-    const session = beginResume(url);
-    try {
-      const res = await fetch(session.requestUrl, {
-        headers: { Accept: "text/event-stream" },
-        signal: ctrl.signal,
-      });
-      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status} ${res.statusText}`);
-      state.connected = true;
-      state.lastByteAt = null;
-      watchdog.refresh();
-      state.activeUrl = url;
-      state.lastError = null;
-      state.stream.connectedAt = Date.now();
-      state.stream.bytesTotal = 0;
-      if (state.counts.info + state.counts.status + state.counts.data > 0) state.stream.reconnects++;
-      if (state.urlIndex % DEVICE_URLS.length !== 0) {
-        process.stderr.write(`[es-net-mcp] connected via fallback ${displayUrl(url)} (primary ${displayUrl(DEVICE_URLS[0])} unavailable)\n`);
-      } else {
-        process.stderr.write(`[es-net-mcp] connected to ${displayUrl(url)}\n`);
-      }
-      const reader = res.body.getReader();
-      let lastSeq = state.dataSeq;
-      const dec = new TextDecoder();
-      let buf = "";
-      let ev = "message", id = null, dataLines = [];
-      const flush = () => {
-        if (dataLines.length) handleFrame(ev, id, dataLines.join(""), session);
-        ev = "message"; id = null; dataLines = [];
-      };
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          state.lastByteAt = Date.now();
-          state.stream.bytesTotal += value.length;
-          const elapsedS = (Date.now() - (state.stream.connectedAt || Date.now())) / 1000;
-          state.stream.bytesPerSec = elapsedS > 1 ? Math.round(state.stream.bytesTotal / elapsedS) : null;
-        }
-        buf += dec.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, idx).replace(/\r$/, "");
-          buf = buf.slice(idx + 1);
-          if (line === "") { flush(); continue; }
-          if (line.startsWith(":")) { resumeComment(session, line); continue; }
-          const colon = line.indexOf(":");
-          if (colon < 0) continue;
-          const key = line.slice(0, colon);
-          const val = line.slice(colon + 1).replace(/^ /, "");
-          if (key === "event") ev = val;
-          else if (key === "id") id = val;
-          else if (key === "data") dataLines.push(val);
-          // retry: ignored (server sends retry: 2000)
-        }
-        if (state.dataSeq !== lastSeq) {
-          lastSeq = state.dataSeq;
-          watchdog.refresh();
-        }
-      }
-      throw new Error("stream closed by device");
-    } catch (e) {
-      clearTimeout(watchdog);
-      ctrl.abort();
-      state.connected = false;
-      if (state.shuttingDown) return;
-      // Give the device that sent these frames one chance to replay before trying a fallback.
-      if (!session.hasData) state.urlIndex = (state.urlIndex + 1) % DEVICE_URLS.length;
-      const nextUrl = DEVICE_URLS[state.urlIndex];
-      noteError(`connection ${displayUrl(url)}`, stalled ? `No new data for ${STALL_MS} ms` : e);
-      if (DEVICE_URLS.length > 1) {
-        process.stderr.write(`[es-net-mcp] retrying with ${displayUrl(nextUrl)} in 1s (tried ${displayUrl(url)})\n`);
-      }
-      await new Promise((r) => setTimeout(r, 1000));
-    }
-  }
+  if (frame?.kind === 'data') {
+    state.latestData = frame;
+    state.latestDataAt = atMs;
+    history.push(frame, atMs);
+    if (store.enabled) store.enqueue({ frame, gap });
+    for (const accept of state.collectors) accept(frame);
+    alerts.observe(frame);
+  } else if (frame?.kind === 'status') {
+    state.status = frame;
+    state.statusAt = atMs;
+    if (store.enabled) store.enqueue({ status: frame, atMs, info: DB_IDENTITY ? state.info : null });
+  } else if (frame?.kind === 'info') {
+    state.info = frame;
+    state.bootId = frame.bootId;
+    if (store.enabled && DB_IDENTITY && state.status) store.enqueue({ status: state.status, atMs: state.statusAt, info: frame });
+  } else if (gap && store.enabled) store.enqueue({ gap });
 }
 
 // ---------------- tools ----------------
@@ -765,11 +605,9 @@ function dataSummary(d) {
   };
 }
 
-function statsSince(msAgo) {
-  const cutoff = Date.now() - msAgo;
+function windowStats(data, msAgo) {
   let frames = 0, samples = 0, maxIntensity = null, maxA = null, maxVec = null;
-  for (const d of state.history) {
-    if (!d.receivedAt || d.receivedAt < cutoff) continue;
+  for (const d of data) {
     frames++; samples += d.count;
     if (d.intensity != null) maxIntensity = maxIntensity == null ? d.intensity : Math.max(maxIntensity, d.intensity);
     if (d.a != null) maxA = maxA == null ? d.a : Math.max(maxA, d.a);
@@ -781,14 +619,13 @@ function statsSince(msAgo) {
   return { windowMs: msAgo, frames, samples, maxIntensity, maxIntensityBucket: intensityBucket(maxIntensity), maxA, maxVecMagnitude: maxVec };
 }
 
-// The ring holds HISTORY_CAP frames, so a window longer than that is silently
-// short. Report how much of the requested window the buffer can actually cover.
-const FRAME_MS = 500;
-function windowCoverage(windowMs) {
-  const oldest = state.history.length ? state.history[0].receivedAt : null;
+// Capacity is an upper bound. Report actual data even during warmup or stalls.
+function windowCoverage(windowMs, frames) {
+  const oldest = history.oldestAt;
   const capped = windowMs > HISTORY_CAP * FRAME_MS;
   const usableMs = Math.min(windowMs, HISTORY_CAP * FRAME_MS);
-  const coverage = Math.min(1, usableMs / windowMs);
+  const spanMs = frames.length ? frames.at(-1).receivedAt - frames[0].receivedAt + FRAME_MS : 0;
+  const coverage = Math.max(0, Math.min(1, frames.length * FRAME_MS / windowMs, spanMs / windowMs));
   return {
     requestedWindowMs: windowMs,
     usableWindowMs: usableMs,
@@ -796,7 +633,7 @@ function windowCoverage(windowMs) {
     capped,
     truncated: coverage < 0.999,
     historyCap: HISTORY_CAP,
-    historyFrames: state.history.length,
+    historyFrames: history.length,
     oldestFrameAt: oldest ? new Date(oldest).toISOString() : null,
   };
 }
@@ -832,7 +669,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        windowMs: { type: "number", description: "Lookback window in ms, default 30000, max 300000" },
+        windowMs: { type: "number", description: "Lookback window in ms, default 30000, max 1800000 (30 minutes)" },
         includeSeries: { type: "boolean", description: "Include flattened series arrays, default false" },
         maxPoints: { type: "number", description: "When includeSeries, downsample to at most this many points, default 500" },
       },
@@ -973,6 +810,7 @@ const TOOLS = [
       },
     },
   },
+  gapTool,
   ...ANALYSIS_TOOLS,
   ...EVENT_TOOLS,
   ...ALERT_TOOLS,
@@ -987,7 +825,7 @@ async function callTool(name, args) {
     return store.enabled ? store.runAnalysis(name, args) : storeDisabled();
   }
   if (EVENT_TOOLS.some(t => t.name === name)) {
-    return store.enabled ? callEventTool(name, store, args) : storeDisabled();
+    return store.enabled ? store.event(name, args) : storeDisabled();
   }
   if (ALERT_TOOLS.some(t => t.name === name)) return alerts.call(name, args);
   if (HEALTH_ALERT_TOOLS.some(t => t.name === name)) return healthAlerts.call(name, args);
@@ -1012,21 +850,17 @@ async function callTool(name, args) {
       return { summary: dataSummary(d), x: d.x, y: d.y, z: d.z };
     }
     case "get_sample_window": {
-      const windowMs = Math.min(Math.max(Number(args.windowMs ?? 30000) || 30000, 1000), 300000);
+      const windowMs = Math.min(Math.max(Number(args.windowMs ?? 30000) || 30000, 1000), HISTORY_MS);
       const includeSeries = !!args.includeSeries;
       const maxPoints = Math.min(Math.max(Number(args.maxPoints ?? 500) || 500, 10), 10000);
-      const cutoff = Date.now() - windowMs;
-      const frames = state.history.filter((d) => d.receivedAt >= cutoff);
-      const out = { stats: statsSince(windowMs), framesInWindow: frames.length, ...statsSince(windowMs) };
-      delete out.stats;
-      out.windowCoverage = windowCoverage(windowMs);
+      const frames = history.snapshot(Date.now(), windowMs);
+      const out = { framesInWindow: frames.length, ...windowStats(frames, windowMs), windowCoverage: windowCoverage(windowMs, frames) };
       if (includeSeries) {
         let xs = [], ys = [], zs = [], tsArr = [];
         for (const d of frames) {
-          const dt = d.count > 0 ? (d.ts) : d.ts;
           for (let i = 0; i < d.x.length; i++) {
             xs.push(d.x[i]); ys.push(d.y[i]); zs.push(d.z[i]);
-            tsArr.push(d.ts + (d.count > 1 ? Math.round((i * (1000 / Math.max(1, (state.info?.sampleHz || 100))))) : 0));
+            tsArr.push(d.ts + Math.round(i * 1000 / Math.max(1, state.info?.sampleHz || 50)));
           }
         }
         const total = xs.length;
@@ -1053,7 +887,10 @@ async function callTool(name, args) {
         lastError: state.lastError,
       };
     }
+    case 'get_gap_diagnostics': return queryGaps(store, diagnostics, args);
     case "get_connection_status": {
+      history.prune(Date.now());
+      diagnostics.prune(Date.now());
       return {
         redact: REDACT_ENABLED,
         url: displayUrl(DEVICE_URL),
@@ -1066,10 +903,12 @@ async function callTool(name, args) {
         lastError: state.lastError,
         bootId: REDACT_ENABLED ? maskId(state.bootId) : state.bootId,
         counts: state.counts,
-        historyFrames: state.history.length,
+        historyFrames: history.length, historyWindowMs: HISTORY_MS,
+        oldestFrameAt: history.oldestAt == null ? null : new Date(history.oldestAt).toISOString(),
+        diagnostics: { buffered: diagnostics.length, latest: diagnostics.latest },
         historyCap: HISTORY_CAP, stalls: state.stalls, stallMs: STALL_MS,
         reconnects: state.stream.reconnects, lastByteAgeMs: state.lastByteAt ? Date.now() - state.lastByteAt : null,
-        resume: { ...state.resume, lastFrameId: state.resumeCursors.get(state.activeUrl)?.lastFrameId ?? null },
+        resume: state.resume,
         lastStatusAgeMs: state.statusAt ? Date.now() - state.statusAt : null,
         lastDataAgeMs: state.latestDataAt ? Date.now() - state.latestDataAt : null,
         hasInfo: !!state.info,
@@ -1077,6 +916,7 @@ async function callTool(name, args) {
         hasData: !!state.latestData,
         db: {
           enabled: !!store.enabled,
+          writer: store.writerStatus?.() ?? null,
           path: dbDisplayPath(),
           engine: store.engine || null,
           reason: store.reason || null,
@@ -1108,30 +948,37 @@ async function callTool(name, args) {
       const historyMs = Math.min(Math.max(Number(args.historyMs ?? 600000) || 600000, 10000), 1800000);
       const waveSeconds = [30, 60, 120].includes(Number(args.waveSeconds)) ? Number(args.waveSeconds) : 30;
       const includeHistory = args.includeHistory === undefined ? true : !!args.includeHistory;
+      const now = Date.now();
+      const frames = history.snapshot(now);
       const dash = buildDashboard({
         info: state.info,
         status: state.status,
         statusAt: state.statusAt,
-        frames: state.history,
+        frames,
         latestData: state.latestData,
         latestDataAt: state.latestDataAt,
         counts: state.counts,
         stream: state.stream,
       });
       // widen/narrow the waveform + history windows per request
-      dash.waveform = { windowMs: waveSeconds * 1000, ...waveStatsLocal(state.history, waveSeconds * 1000) };
+      dash.waveform = { windowMs: waveSeconds * 1000, ...waveStatsLocal(frames, waveSeconds * 1000, now) };
       dash.intensityHistory = [];
       if (includeHistory) {
-        const now = Date.now();
-        const backfill = store.enabled && (!state.history.length || state.history[0].receivedAt > now - historyMs);
-        const points = backfill ? store.trendPoints({ fromMs: now - historyMs, toMs: now + 1 })
-          : intensityHistoryLocal(state.history, historyMs, now);
+        const writer = store.writerStatus?.();
+        let backfill = store.enabled && !writer.lastError && writer.oldestPendingMs < 1000
+          && (!frames.length || frames[0].receivedAt > now - historyMs + FRAME_MS);
+        let points;
+        if (backfill) {
+          try { points = await store.trendPoints({ fromMs: now - historyMs, toMs: now + 1 }); }
+          catch { backfill = false; dash.historyBackfillFailed = true; }
+        }
+        if (!backfill) points = intensityHistoryLocal(frames, historyMs, now);
         const actual = points.length ? points.at(-1).t - points[0].t : 0;
         const coverage = Math.min(1, points.length * 500 / historyMs, (actual + 500) / historyMs);
         dash.intensityHistory = points;
-        dash.historyCoverage = { source: backfill ? 'sqlite' : 'memory', requestedWindowMs: historyMs,
-          actualWindowMs: actual, coverage, truncated: coverage < 0.999, expectedFrameMs: 500,
-          ...(backfill ? {} : windowCoverage(historyMs)) };
+        dash.historyCoverage = { ...(backfill ? {} : windowCoverage(historyMs, frames)),
+          source: backfill ? 'sqlite' : 'memory', requestedWindowMs: historyMs,
+          actualWindowMs: actual, coverage, truncated: coverage < 0.999, expectedFrameMs: FRAME_MS };
       }
       const out = maybeRedact(dash);
       out.connected = state.connected;
@@ -1143,7 +990,7 @@ async function callTool(name, args) {
       const limit = Math.min(Math.max(Number(args.limit ?? 100) || 100, 1), 5000);
       const offset = Math.max(Number(args.offset ?? 0) || 0, 0);
       const order = String(args.order || "desc").toLowerCase() === "asc" ? "asc" : "desc";
-      const frames = store.query({
+      const frames = await store.query({
         fromMs: args.from, toMs: args.to, timeField: args.timeField, limit, offset, order,
         minIntensity: args.minIntensity, includeWaveform: !!args.includeWaveform,
       });
@@ -1169,7 +1016,7 @@ async function callTool(name, args) {
     }
     case "get_db_stats": {
       if (!store.enabled) return storeDisabled();
-      const s = store.stats();
+      const s = await store.stats();
       return { ...s, path: dbDisplayPath(), identity: !!DB_IDENTITY };
     }
     case "export_stationxml": {
@@ -1221,7 +1068,7 @@ async function callTool(name, args) {
       if (!DB_IDENTITY) {
         return { enabled: false, error: "identity logging disabled", hint: "start with --db-identity or ES_NET_DB_IDENTITY=1 to store SSID/BSSID/IP/MAC/hostname" };
       }
-      const row = store.latestIdentity();
+      const row = await store.latestIdentity();
       return { enabled: true, database: store.path ? dbDisplayPath() : null, latest: row ? maybeRedact(row) : null };
     }
     case "get_device_settings": {
@@ -1392,6 +1239,7 @@ if (MCP_HTTP_PORT) {
 }
 
 let stdinBuf = "";
+const stdioCalls = new Set();
 process.stdin.on("error", () => {});
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
@@ -1404,21 +1252,53 @@ process.stdin.on("data", (chunk) => {
     let msg;
     try { msg = JSON.parse(line); } catch { continue; }
     const bucket = [];
-    rpcScope.run(bucket, () => handle(msg)).catch((e) => {
+    const call = rpcScope.run(bucket, () => handle(msg)).catch((e) => {
       bucket.push({ jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32603, message: String(e && e.message || e) } });
     }).finally(() => {
       for (const out of bucket) process.stdout.write(JSON.stringify(out) + "\n");
+      stdioCalls.delete(call);
     });
+    stdioCalls.add(call);
   }
 });
 
 process.stderr.write(`[es-net-mcp] starting, redact=${REDACT_ENABLED}, urls=${displayUrls(DEVICE_URLS).join(" -> ")}\n`);
 if (store.enabled) process.stderr.write(`[es-net-mcp] history db: ${dbDisplayPath()} (retention ${DB_RETENTION_DAYS}d)\n`);
 else process.stderr.write(`[es-net-mcp] history db disabled: ${store.reason}\n`);
-const shutdown = () => { state.shuttingDown = true; state.abort?.abort(); store.close?.(); fdsn?.stop?.(); };
-process.on("exit", shutdown);
-process.on("SIGINT", () => { shutdown(); process.exit(0); });
-process.on("SIGTERM", () => { shutdown(); process.exit(0); });
+let stopping = false, receiver, restart;
+function startReceiver() {
+  receiver = new Worker(new URL('./sse-worker.mjs', import.meta.url), { workerData: { urls: DEVICE_URLS, stallMs: STALL_MS } });
+  receiver.on('message', receive);
+  receiver.on('error', e => process.stderr.write(`[es-net-mcp] receiver: ${e.message}\n`));
+  receiver.once('exit', code => {
+    if (stopping) return;
+    receive({ state: { connected: false }, error: `receiver stopped (${code})`, gap: { atMs: Date.now(), kind: 'receiver_stopped' } });
+    restart = setTimeout(startReceiver, 1000);
+  });
+}
+async function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  clearTimeout(restart);
+  healthAlerts.stop();
+  fdsn?.stop?.();
+  if (receiver.threadId !== -1) {
+    const exited = new Promise(resolve => receiver.once('exit', resolve));
+    receiver.postMessage('stop');
+    const timeout = setTimeout(() => receiver.terminate(), 2500);
+    await exited;
+    clearTimeout(timeout);
+  }
+  try { await store.close?.(); }
+  catch (e) { process.stderr.write(`[es-net-mcp] shutdown: ${e.message}\n`); process.exit(1); }
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+if (!MCP_HTTP_PORT && !fdsn) process.stdin.on('end', async () => {
+  await Promise.allSettled(stdioCalls);
+  await shutdown();
+});
 if (fdsn) fdsn.start().catch((e) => process.stderr.write(`[es-net-mcp] fdsn failed to start: ${e && e.message || e}\n`));
 else process.stderr.write(`[es-net-mcp] fdsn disabled (--fdsn to serve /fdsnws/ on port ${FDSN_PORT})\n`);
-connectLoop().catch((e) => noteError("fatal", e));
+startReceiver();

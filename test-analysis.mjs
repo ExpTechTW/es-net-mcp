@@ -61,7 +61,15 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 59);
+    assert.equal(new Set(tools).size, 60);
+    assert.ok(tools.includes('get_gap_diagnostics'));
+    const diagnostics = (await tool('get_gap_diagnostics')).structuredContent;
+    assert.equal(diagnostics.source, file ? 'sqlite' : 'memory');
+    assert.equal(diagnostics.total, 0);
+    const live = (await tool('get_sample_window', { windowMs: 1800000 })).structuredContent;
+    assert.equal(live.windowMs, 1800000);
+    assert.equal(live.windowCoverage.historyCap, 3600);
+    assert.equal(live.windowCoverage.coverage, 0);
     const argsFor = name => name === 'get_daily_report' ? { date }
       : name === 'match_earthquakes' ? { ...range, threshold: 8, reports: [{ id: 't', time: new Date(start + 500).toISOString(), magnitude: 4 }] }
       : name === 'get_event_comparison' || name === 'compare_periods' ? { ...range, compareFrom: start + 60000 }
@@ -1024,6 +1032,11 @@ async function testOpsTrends() {
 
 if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
+  // The receiver has its own fetch. Keep it on a silent local fixture.
+  const { createServer } = await import('node:http');
+  const endpoint = createServer((req, res) => res.write(': idle\n\n'));
+  await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
+  process.argv.push('--url', `http://127.0.0.1:${endpoint.address().port}/events`);
   await import('./server.mjs');
 } else {
   assert.deepEqual(ANALYSIS_TOOLS.map(t => t.name), [...analysisNames, ...quakeNames]);

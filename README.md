@@ -68,7 +68,7 @@ ES_NET_REDACT=0 node server.mjs       # 脫敏關
 | `ES_NET_DB_RETENTION_DAYS` | `--db-retention-days <n>` | `7` | 保留天數；`0` = 永久保留 |
 | `ES_NET_DB_IDENTITY` | `--db-identity` / `--no-db-identity` | 關 | opt-in 身分欄位（SSID/BSSID/IP/gateway/DNS/hostname/chipId…） |
 | `ES_NET_CONFIG` | `--config <FILE>` | — | JSON 設定檔；優先序為 CLI > 環境變數 > 設定檔 |
-| `ES_NET_HISTORY_CAP` | `--history-cap <n>` | `2000` | 記憶體內保留的幀數，供即時工具與波形視窗使用 |
+| `ES_NET_HISTORY_CAP` | `--history-cap <n>` | `3600` | 即時波形暫存的幀數上限。每秒 2 幀時可保留 30 分鐘，另按接收時間淘汰超過 30 分鐘的資料 |
 | `ES_NET_STALL_MS` | `--stall-ms <n>` | `20000` | 已連線但這麼久沒有新資料就重新連線（最小 `1000`） |
 | `ES_NET_ANALYSIS_WORKERS` | `--analysis-workers <n>` | `2` | 可同時執行的分析讀取槽數（1–8）；每個槽有獨立的唯讀 SQLite 連線 |
 | `ES_NET_ANALYSIS_TIMEOUT_MS` | `--analysis-timeout-ms <n>` | `60000` | 單次分析超過這個毫秒數就回報錯誤並回收執行緒，而不是讓呼叫端無限等待 |
@@ -195,9 +195,23 @@ oled_sleep=1&buzz1=2&buzz2=4
 
 實測 `?last=14498` 回傳 `: replay 14499-14502`，補送這四幀後銜接即時資料。官方 client 據此統計補回、遺漏、重複及解碼失敗的幀。
 
-[`server.mjs`](./server.mjs) 會解析這兩行註解：收到 `: boot` 就把游標綁到該開機識別碼，換了 boot 就重置（新開機的 id 會從頭來）；收到 `: replay <from>-<to>` 就記下裝置這次補送的範圍。重連時若同一端點已有游標，會自動帶上 `?last=<最後收到的 id>`，裝置先補送缺漏再銜接即時資料。曾經收到過資料的端點會優先重連（讓它有機會補送），真的沒有資料才換備援位址。
+獨立的 [SSE 接收執行緒](./sse-worker.mjs) 負責讀取、接收時間戳、解碼、去重、停滯偵測與重連。收到 `: boot` 就把游標綁到該開機識別碼，換了 boot 就重置。收到 `: replay <from>-<to>` 就記下裝置這次補送的範圍。重連時若同一端點已有游標，會自動帶上 `?last=<最後收到的 id>`，裝置先補送缺漏再銜接即時資料。曾經收到過資料的端點會優先重連，沒有資料才換備援位址。
 
 去重鍵是 `boot|ts|frameId`，加上開機識別碼後，新開機重用相同 id 與時間戳的幀不會被誤刪。`get_connection_status` 的 `resume` 回報續傳狀況：`requests`（帶 `last` 的連線次數）、`recoveredFrames`（落在裝置補送範圍內、且是第一次收到的幀）、`skippedIds`（相鄰 id 之間沒收到的數量）、`bootChanges`、`requestedAfter`、`advertisedRange` 與 `lastFrameId`。
+
+### 缺幀診斷
+
+先查 `get_connection_status`。`resume.skippedIds` 是接收時觀察到的跳號數，`db.writer.pendingFrames` 是還沒收到交易成功回覆的幀數，`db.writer.droppedFrames` 才是本機待寫佇列淘汰的幀數。三者不要相加。`diagnostics.latest` 顯示近期最後一筆診斷。
+
+`get_gap_diagnostics` 預設查 SQLite 最近 24 小時，支援 `from`（含）、`to`（不含）、`kind`、`limit`（預設 20、最多 200）、`offset`。`counts` 和 `missingIds` 涵蓋符合篩選的全部紀錄，`records` 按新到舊分頁。鎖庫期間可指定 `source: "memory"` 直接查 RAM，最多保留最近 30 分鐘的 1,000 筆。停用 SQLite 時預設查 RAM。升級前的歷史資料不會補建診斷。
+
+| 想確認的狀況 | `get_gap_diagnostics` 參數 | 判讀方式 |
+|---|---|---|
+| 重連後仍有跳號 | `{"kind":"missing_ids","limit":10}` | 比對 `firstMissingId`、`lastMissingId`、`requestedAfter`、`advertisedRange` 和 `replayed`。後續遲到的幀不會改寫當時的紀錄 |
+| 收到得比較晚 | `{"kind":"receive_gap"}` | 比對 `receiveIntervalMs` 與 `deviceIntervalMs`。接收間隔超過 750 ms 就會記錄，與健康告警採用的顯著缺口門檻分開 |
+| SQLite 重試或淘汰 | `{"source":"memory","limit":20}` | 查看 `writer_retry`、`writer_overflow` 和 `pendingFrames`。`dispatchLagMs` 是接收執行緒到主執行緒的耗時 |
+
+另外記錄 `missing_id`、`duplicate`、`sequence_anomaly`、`decode_error`、`boot_change`、`stall`、`disconnect` 及執行緒異常退出。`atMs` 為 Unix 毫秒。`endpoint` 只記端點順序，診斷不保存 URL、boot ID、網路識別欄位或原始波形。
 
 ## 工具
 
@@ -209,7 +223,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `list_devices` | 讀取裝置清單（`GET /devices`）：`self`／`owner` 與 `devices[{id,model,ip,web}]`，即官方儀表板的裝置選單來源。裝置 id 與 IP 預設遮罩 |
 | `set_device_settings` | **會改動裝置**：寫入 `oledSleep`／`buzz1`／`buzz2`（`POST /settings`，帶 `X-ES-Settings: 1`）。只送硬體支援的欄位，違反等級規則時直接拒絕並回傳原因，成功時回傳寫入前後的設定 |
 | `get_latest_samples` | 最新一幀 x/y/z + summary（last sample、max \|v\|、intensity bucket） |
-| `get_sample_window` | 近 `windowMs` 聚合：幀數、樣本數、max intensity/a/vector，並以 `windowCoverage` 回報記憶體環能覆蓋多少視窗；可選 `includeSeries` 拉序列 |
+| `get_sample_window` | 用 RAM 查最近 `windowMs`（最多 1,800,000 ms）的幀數、樣本數、強度和峰值。`windowCoverage.coverage` 依幀數和首末幀跨度估計，可選 `includeSeries` 拉序列 |
 | `stream_samples` | 即時等下 N 幀（地震當下抓波形用）；`includeWaveform` 一併回傳 x/y/z，環滿時仍照樣收到新幀 |
 | `get_spectrum` | 計算指定時間範圍內波形的單邊功率譜密度 (PSD)，可用於比較不同時段的頻率成分 |
 | `get_band_energy` | 計算特定頻率範圍內的總能量，可用於區分交通/機器噪音與寬頻震動 |
@@ -221,6 +235,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_waveform_summary` | 把一段波形降採樣成每桶每軸的 min／max／RMS 包絡，畫長區間時不必傳輸每個樣本 |
 | `get_polarization` | 三軸頻譜極化：各頻段的直線度、平面性與主要運動的方位角／入射角 |
 | `get_connection_status` | SSE 連線狀態、錯誤、幀計數（URL/bootId 預設遮罩）；`resume` 回報續傳請求、補回幀數、遺漏 id 數與 boot 變更 |
+| `get_gap_diagnostics` | 查詢接收跳號、時間間隔、重連、解碼與寫入異常，支援 SQLite 歷史和即時 RAM 紀錄 |
 | `get_dashboard` | **官網儀表板全部指標一次帶走**：頂部狀態、六個指標磚、波形 RMS/峰值、震度歷史（環不足時自動從 SQLite 補回，`historyCoverage` 標示來源與覆蓋率）、網路（auth/PHY/TX power/斷線原因）、系統（heap 細項/任務）、感測器與時間（傾斜/時鐘漂移/延遲）、電源與串流計數 |
 | `query_history` | 查本地 SQLite 歷史（重啟不消失）：時間區間內的每幀 intensity/PGA/RMS/峰值，可選帶原始 x/y/z 波形 |
 | `export_history` | 把歷史匯出成 CSV、JSONL 或 **miniSEED** 檔，回傳 `path`、`rows`、`bytes`。未指定 `path` 時寫入系統暫存目錄 |
@@ -451,12 +466,16 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 
 ## 本地微型資料庫（SQLite）
 
-收到的每一幀 DATA 會落一列到單一 SQLite 檔（`node:sqlite` 內建模組，零 npm 依賴），STATUS 每分鐘一列。記憶體 ring buffer（2000 幀）只保留近期資料，資料庫則用來事後回查／匯出。
+每一幀 DATA 在 SQLite 存一列，STATUS 按接收當下的分鐘存一列。主執行緒收到解碼結果就更新 RAM、串流訂閱和 PGA 告警。SQLite 的波形打包、批次交易和保留期清理在獨立執行緒執行。即使 SQLite 在等待寫鎖，`get_sample_window`、`get_latest_samples` 和 `get_connection_status` 仍可使用。啟動後 RAM 從空白開始，預設保留 30 分鐘，最多 3,600 幀，密集補送或自訂較小的 `--history-cap` 會縮短可用時間。
+
+待寫佇列獨立於即時波形暫存。每 500 ms 或累積 64 筆送出一批，收到提交成功的回覆才釋放。失敗時保留該批、依序重試，重試間隔上限 5 秒。佇列最多 7,200 筆（含狀態與診斷），超量或等候逾 30 分鐘時淘汰最舊的等待項，保留正在提交或重試的批次。`db.writer` 顯示 `pending`、`pendingFrames`、`oldestPendingMs`、`retries`、`lastError`、`lastCommitAt` 和丟棄計數。`--history-cap` 不調整待寫上限。
+
+歷史查詢會等候呼叫前已接收的資料提交，等待超過 5 秒會回報逾時，寫入仍會重試。一般停止時先停止收流，再等候最多 10 秒排空待寫資料。強制結束、斷電或排空失敗可能遺失未提交的資料。若寫入執行緒異常退出，查看 `writer_stopped` 並重啟服務以恢復持久化。
 
 | 項目 | 預設 |
 |---|---|
 | 檔案路徑 | Windows `%LOCALAPPDATA%\es-net-mcp\data.db`；macOS `~/Library/Application Support/es-net-mcp/data.db`；Linux `~/.local/share/es-net-mcp/data.db` |
-| 保留天數 | 7 天（啟動與每小時自動清理；`0` = 永久保留） |
+| 保留天數 | 7 天（啟動與每分鐘自動清理，`0` = 永久保留） |
 | 每幀內容 | `ts`/`recv_at`/`frame_id`/`n`/`intensity`/`a`/`pga`/三軸 RMS 與峰值/感測器旗標，波形以 float32 交錯打包成 BLOB（每樣本 12 bytes，50 Hz 約 6 MB/小時含索引） |
 
 ```bash
@@ -468,7 +487,7 @@ ES_NET_DB=off ES_NET_DB_RETENTION_DAYS=0 node server.mjs
 
 > `node:sqlite` 需要 Node >= 22.5（Node 23.4 起免 `--experimental-sqlite`）。在較舊的 Node 上伺服器照常運作，只是資料庫停用，`get_db_stats` 會回報原因。
 
-資料表：`frames`（每幀一列，含 `wav` BLOB）、`status_log`（每分鐘一列 heap/CPU/WiFi/電源）、`meta`。採 WAL 模式，寫入以每 64 幀或 500 ms 批次交易。
+SQLite 採用 WAL 模式。`frames` 保存波形，`status_log` 保存數值狀態，`gap_log` 保存缺幀診斷並沿用相同保留天數，`meta` 保存幀數。舊資料庫首次開啟時會自動建立診斷表和時間索引。
 
 `status_log` 另存 status v3 的 `heapDetail`（`heap_alloc`／`heap_blocks_alloc`／`heap_blocks_free`）與 `level`（`gx`／`gy`／`gz` 重力向量、`leveled` 水平旗標）。v1／v2 裝置或尚未收到 v3 狀態時這些欄位為 `NULL`，不會補 0。舊資料庫在開啟時會自動補上這些欄位（`ALTER TABLE ADD COLUMN`，只增不減），既有列不受影響。
 
@@ -536,7 +555,10 @@ npx（已發佈）或在地 `--prefix`，見 [`mcp-config.json`](./mcp-config.js
 
 ## 檔案
 
-- [`server.mjs`](./server.mjs) — MCP JSON-RPC over stdio + SSE 客戶端（mDNS 主要 / IP 備援、預設脫敏、`bin` 進入點、history ring buffer 2000 幀）
+- [`server.mjs`](./server.mjs) — MCP JSON-RPC 進入點、即時視窗、警報與執行緒管理
+- [`sse-worker.mjs`](./sse-worker.mjs) — 獨立 SSE 接收、續傳與缺幀判斷
+- [`live-buffer.mjs`](./live-buffer.mjs) — 30 分鐘環形暫存與診斷查詢
+- [`async-store.mjs`](./async-store.mjs) 和 [`db-worker.mjs`](./db-worker.mjs) — 待寫佇列、確認回覆、重試與 SQLite 執行緒
 - [`attach.mjs`](./attach.mjs) — `--attach` 的 stdio↔HTTP 橋接：讓常駐 daemon 與隨選 MCP client 分離
 - [`package.json`](./package.json) — `bin` + `files` 白名單，`npx -y es-net-mcp` 與安裝指令皆由此設定
 - [`decode.mjs`](./decode.mjs) — info/status/data 二進位封包解碼器（含 CRC、Exp-Golomb、`redact()`；info v1–v4、status v1–v6）

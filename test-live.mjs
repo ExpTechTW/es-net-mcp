@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,8 +7,7 @@ import { Worker, isMainThread, parentPort, workerData, MessageChannel } from 'no
 import { encodeDataFrame, samples } from './fixtures.mjs';
 import { crc16 } from './decode.mjs';
 
-// The server is exercised through its real JSON-RPC streams; only fetch is faked,
-// so a synthetic device can push frames, stall, disconnect and replay at will.
+// Exercise real JSON-RPC and HTTP SSE. Only auxiliary requests are stubbed.
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function rpcClient(worker, notifications = []) {
@@ -73,7 +73,7 @@ async function suite() {
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL(import.meta.url), {
     stdin: true, stdout: true, stderr: true, transferList: [port2],
-    argv: ['--url', 'http://device.local/events?fixture=1', '--db', file, '--db-retention-days', '0',
+    argv: ['--db', file, '--db-retention-days', '0',
       '--history-cap', '3', '--stall-ms', '1000', '--no-redact'],
     workerData: { mock: true, control: port2 },
   });
@@ -128,6 +128,7 @@ async function suite() {
     const after = await callTool(rpc, 'get_connection_status');
     assert.equal(after.counts.data - before.counts.data, 0, 'replayed frames must not be stored again');
     assert.equal(after.counts.duplicates - before.counts.duplicates, 3, 'replays must be counted as duplicates');
+    assert.equal((await callTool(rpc, 'get_gap_diagnostics', { source: 'memory', kind: 'duplicate' })).total, after.counts.duplicates);
 
     // 3. The watchdog reconnects. The device can replay 206–207 but has lost 204–205.
     send({ type: 'nextConnection', after: 203, range: [206, 207], frames: [
@@ -145,6 +146,20 @@ async function suite() {
     assert.equal(reconnected.counts.duplicates - after.counts.duplicates, 1);
     const replayed = await callTool(rpc, 'query_history', { from: base + 5000, to: base + 5500, timeField: 'device', order: 'asc' });
     assert.deepEqual(replayed.frames.map((frame) => frame.frameId), [206, 207]);
+    const gaps = await callTool(rpc, 'get_gap_diagnostics', { kind: 'missing_ids', limit: 1 });
+    assert.equal(gaps.source, 'sqlite');
+    assert.equal(gaps.total, 2);
+    assert.equal(gaps.missingIds, 99);
+    assert.equal(gaps.nextOffset, 1);
+    const gap = gaps.records[0];
+    assert.deepEqual([gap.previousFrameId, gap.firstMissingId, gap.lastMissingId, gap.frameId], [203, 204, 205, 206]);
+    assert.equal(gap.deviceIntervalMs, 1500);
+    assert.equal(gap.replayed, true);
+    assert.equal(gap.afterReconnect, true);
+    assert.deepEqual(gap.advertisedRange, { from: 206, to: 207 });
+    assert.doesNotMatch(JSON.stringify(gaps), /0123abcd|127\.0\.0\.1|ABCDEF1/);
+    const memory = await callTool(rpc, 'get_gap_diagnostics', { source: 'memory', kind: 'missing_ids' });
+    assert.deepEqual(memory.records[0], gap);
 
     // 4. On reboot the device can reuse both ids and timestamps. Reconnect again
     // to check that the next request uses the new boot's cursor.
@@ -167,6 +182,8 @@ async function suite() {
     assert.equal(bootless.resume.bootChanges, 1, 'a missing boot comment must not count as a reboot');
     assert.equal(bootless.resume.requests - resumedAgain.resume.requests, 1);
     assert.equal(bootless.resume.requestedAfter, 101);
+    assert.equal((await callTool(rpc, 'get_gap_diagnostics', { kind: 'boot_change' })).total, 1);
+    assert.equal((await callTool(rpc, 'get_gap_diagnostics', { kind: 'sequence_anomaly' })).total, 0);
 
     const empty = await callTool(rpc, 'stream_samples', { frames: 2, timeoutMs: 1200 });
     assert.equal(empty.collected, 0);
@@ -213,11 +230,11 @@ async function suite() {
     assert.deepEqual(stationXml.channels, channels);
     assert.equal(stationXml.latitude, 24.5);
     assert.equal(stationXml.longitude, 121.5);
-    assert.match(stationXml.seedlink, /^tcp:\/\/device\.local:18000$/);
+    assert.equal(stationXml.seedlink, 'tcp://127.0.0.1:18000');
     const stationText = fs.readFileSync(stationXml.path, 'utf8');
     assert.match(stationText, /<Latitude unit="DEGREES">24\.5<\/Latitude>/);
     assert.match(stationText, /<Station code="CDEF1"/);
-    assert.match(stationText, /SeedLink tcp:\/\/device\.local:18000/);
+    assert.match(stationText, /SeedLink tcp:\/\/127\.0\.0\.1:18000/);
     const stats = await callTool(rpc, 'get_db_stats');
     assert.ok(stats.bytes > 0 && stats.walBytes >= 0, 'db stats must report file and WAL size');
 
@@ -314,10 +331,17 @@ async function suite() {
       const s = await callTool(rpc, 'get_alert_status');
       return s.counts.raised >= 1 ? s : null;
     }, 'capture alert never fired');
-    const captured = await waitUntil(async () => {
-      const s = await callTool(rpc, 'get_alert_status');
-      return s.counts.captures >= 1 ? s : null;
-    }, 'alert never captured an event');
+    // Keep this loopback stream active during the capture window. Otherwise a
+    // second silent connection would redirect the receiver to real mDNS.
+    let heartbeat = 1000;
+    const keepAlive = setInterval(() => send({ type: 'push', frameId: ++heartbeat, ts: base + heartbeat * 500, amp: 0.2 }), 250);
+    let captured;
+    try {
+      captured = await waitUntil(async () => {
+        const s = await callTool(rpc, 'get_alert_status');
+        return s.counts.captures >= 1 ? s : null;
+      }, 'alert never captured an event');
+    } finally { clearInterval(keepAlive); }
     assert.ok(captured.counts.captured >= 1, 'the capture must save at least one candidate');
     assert.ok(captured.lastCapture.from && captured.lastCapture.to, 'the capture reports its window');
     assert.equal(captured.counts.captureErrors, 0);
@@ -337,17 +361,58 @@ async function suite() {
     assert.equal((await callTool(rpc, 'prune_events', { eventIds: [eventId] })).removed, 1);
     assert.equal((await callTool(rpc, 'list_events', {})).total, saved.total - 1);
 
+    // Hold the only SQLite write lock past busy_timeout. SSE and RAM reads
+    // must keep advancing, then a history read must see the entire retry once.
+    const { DatabaseSync } = await import('node:sqlite');
+    const lock = new DatabaseSync(file);
+    let last = 10000, timer;
+    const push = () => send({ type: 'push', frameId: ++last, ts: base + last * 500, amp: 0.2 });
+    try {
+      const beforeLock = await waitConnected(rpc);
+      lock.exec('BEGIN IMMEDIATE');
+      push();
+      timer = setInterval(push, 120);
+      const retry = await waitStatus(rpc, s => s.db.writer.retries > 0, 'locked batch was never retried');
+      assert.equal(retry.stalls, beforeLock.stalls);
+      assert.ok(retry.db.writer.pendingFrames >= 10);
+      assert.equal(retry.db.writer.droppedFrames, 0);
+      const live = await callTool(rpc, 'get_latest_samples');
+      assert.ok(live.summary.frameId >= 10010);
+      const retryLog = await callTool(rpc, 'get_gap_diagnostics', { source: 'memory', kind: 'writer_retry' });
+      assert.equal(retryLog.total, 1);
+      const buffered = await callTool(rpc, 'get_dashboard', { historyMs: 1800000 });
+      assert.equal(buffered.historyCoverage.source, 'memory');
+      assert.equal(buffered.intensityHistory.length, 3);
+    } finally {
+      clearInterval(timer);
+      lock.close(); // rolls back and releases the lock
+    }
+    await waitStatus(rpc, s => s.resume.lastFrameId === last, 'live tail did not arrive');
+    const drained = await callTool(rpc, 'query_history', { from: base + 10001 * 500, timeField: 'device', order: 'asc' });
+    assert.deepEqual(drained.frames.map(f => f.frameId), Array.from({ length: last - 10000 }, (_, i) => i + 10001));
+    assert.equal((await callTool(rpc, 'get_gap_diagnostics', { kind: 'writer_retry' })).total, 1);
+    assert.equal((await callTool(rpc, 'get_connection_status')).db.writer.pendingFrames, 0);
+    console.log(`OK SQLite lock recovery: ${drained.count} frames, ordered, no loss or duplicates`);
+
+    // EOF on the stdio server must drain the tail without a final read call.
+    await waitConnected(rpc);
+    push();
+    await waitStatus(rpc, s => s.resume.lastFrameId === last, 'shutdown frame never arrived');
+    const exit = new Promise(resolve => worker.once('exit', resolve));
+    worker.stdin.end();
+    assert.equal(await exit, 0);
+    const check = new DatabaseSync(file, { readOnly: true });
+    try { assert.equal(check.prepare('SELECT frame_id FROM frames ORDER BY id DESC LIMIT 1').get().frame_id, last); }
+    finally { check.close(); }
     console.log('OK live stream tests');
   } finally {
-    worker.stdin.end();
-    await worker.terminate();
+    if (worker.threadId !== -1) await worker.terminate();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-// ---- worker side: fake fetch behaving like the device SSE endpoint ----
+// ---- worker side: loopback device SSE endpoint ----
 async function fakeServer(control) {
-  const enc = new TextEncoder();
   let boot = '0123abcd';
   let nextConnection = null;
   const listeners = new Set();
@@ -406,29 +471,26 @@ async function fakeServer(control) {
       return new Response('loc_code,id,lat,lon,floor,code,net,time,work\n3,ABCDEF1,24.5,121.5,2,235,4,2025-12-12,1\n',
         { status: 200, headers: { 'content-type': 'application/json' } });
     }
-    const body = new ReadableStream({
-      start(controller) {
-        const listener = {
-          send: (text) => controller.enqueue(enc.encode(text)),
-          drop: () => {
-            if (listeners.delete(listener)) controller.close();
-          },
-        };
-        listeners.add(listener);
-        opts.signal?.addEventListener('abort', listener.drop, { once: true });
-        const next = nextConnection;
-        nextConnection = null;
-        boot = next?.boot ?? boot;
-        const replay = next && target.searchParams.get('last') === String(next.after)
-          && target.searchParams.get('fixture') === '1';
-        if (!next?.noBoot) listener.send(`: boot ${boot}\r\n`);
-        listener.send(`: replay ${replay ? next.range.join('-') : '-'}\r\n\r\n`);
-        listener.send(infoFrame);
-        if (replay) for (const frame of next.frames) listener.send(sseFrame(frame));
-      },
-    });
-    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    throw new Error(`unexpected fetch ${target.pathname}`);
   };
+  const endpoint = http.createServer((req, res) => {
+    const target = new URL(req.url, 'http://127.0.0.1');
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const listener = { send: text => res.write(text), drop: () => res.end() };
+    listeners.add(listener);
+    res.on('close', () => listeners.delete(listener));
+    const next = nextConnection;
+    nextConnection = null;
+    boot = next?.boot ?? boot;
+    const replay = next && target.searchParams.get('last') === String(next.after)
+      && target.searchParams.get('fixture') === '1';
+    if (!next?.noBoot) listener.send(`: boot ${boot}\r\n`);
+    listener.send(`: replay ${replay ? next.range.join('-') : '-'}\r\n\r\n`);
+    listener.send(infoFrame);
+    if (replay) for (const frame of next.frames) listener.send(sseFrame(frame));
+  });
+  await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
+  process.argv.push('--url', `http://127.0.0.1:${endpoint.address().port}/events?fixture=1`);
   await import('./server.mjs');
 }
 
