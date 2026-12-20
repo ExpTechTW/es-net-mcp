@@ -37,6 +37,7 @@ import { loadConfig, validateArgs } from './config.mjs';
 import { fetchStationTable, findStation, buildStationXml, stationXmlPath, writeStationXml, STATION_TABLE_URL, DEFAULT_CHANNELS } from "./stationxml.mjs";
 import { stationFromDeviceId } from "./mseed.mjs";
 import { createFdsnService, CHANNEL_AXES } from "./fdsn.mjs";
+import { createPerformanceMonitor, performanceTool } from './performance.mjs';
 
 const VERSION = (() => {
   try { return JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8")).version || "0.0.0"; }
@@ -256,6 +257,7 @@ const ANALYSIS_TIMEOUT_MS = (() => {
   const n = Number(raw);
   return Number.isSafeInteger(n) && n >= 1000 && n <= 600000 ? n : 60000;
 })();
+const performance = createPerformanceMonitor({ slowRpcMs: 250, slowToolMs: 250 });
 const diagnostics = new LiveBuffer(1000, HISTORY_MS);
 const rememberGap = gap => diagnostics.push(gap, gap.atMs);
 const store = DB_OFF
@@ -549,6 +551,7 @@ function collectFrames(want, timeoutMs) {
 
 // Keep the live view and notify clients without waiting for a database lock.
 function receive({ state: snapshot, opened, frame, gap, error, endpoint, atMs }) {
+  if (atMs != null) performance.recordSseDispatch(atMs, frame?.kind || gap?.kind || 'state');
   Object.assign(state, snapshot);
   state.activeUrl = DEVICE_URLS[state.activeIndex] ?? null;
   if (opened) {
@@ -811,6 +814,7 @@ const TOOLS = [
     },
   },
   gapTool,
+  performanceTool,
   ...ANALYSIS_TOOLS,
   ...EVENT_TOOLS,
   ...ALERT_TOOLS,
@@ -888,6 +892,15 @@ async function callTool(name, args) {
       };
     }
     case 'get_gap_diagnostics': return queryGaps(store, diagnostics, args);
+    case 'get_performance_diagnostics': {
+      const db = store.enabled ? await store.performanceStatus?.() ?? null : null;
+      return performance.status({
+        limit: args.limit,
+        slowOnly: args.slowOnly,
+        sse: state.stream,
+        db,
+      });
+    }
     case "get_connection_status": {
       history.prune(Date.now());
       diagnostics.prune(Date.now());
@@ -1170,38 +1183,48 @@ function result(id, r) { send({ jsonrpc: "2.0", id, result: r }); }
 function rpcError(id, code, message) { send({ jsonrpc: "2.0", id, error: { code, message } }); }
 
 async function handle(msg) {
-  const { id, method, params } = msg;
-  if (method === "initialize") {
-    return result(id, {
-      protocolVersion: (params && params.protocolVersion) || "2024-11-05",
-      capabilities: { tools: {} },
-      serverInfo: { name: "es-net-mcp", version: VERSION },
-    });
-  }
-  if (method === "notifications/initialized" || method === "ping") {
-    if (id !== undefined) result(id, {});
-    return;
-  }
-  if (method === "tools/list") {
-    return result(id, { tools: TOOLS });
-  }
-  if (method === "tools/call") {
-    const name = params && params.name;
-    const args = (params && params.arguments) || {};
-    try {
-      const data = await callTool(name, args);
+  const finishRpc = performance.startRpc(msg);
+  let rpcErrorFromHandler = null;
+  try {
+    const { id, method, params } = msg;
+    if (method === "initialize") {
       return result(id, {
-        content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
-        structuredContent: data,
-      });
-    } catch (e) {
-      return result(id, {
-        content: [{ type: "text", text: `Error: ${e.message}` }],
-        isError: true,
+        protocolVersion: (params && params.protocolVersion) || "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: "es-net-mcp", version: VERSION },
       });
     }
+    if (method === "notifications/initialized" || method === "ping") {
+      if (id !== undefined) result(id, {});
+      return;
+    }
+    if (method === "tools/list") {
+      return result(id, { tools: TOOLS });
+    }
+    if (method === "tools/call") {
+      const name = params && params.name;
+      const args = (params && params.arguments) || {};
+      try {
+        const data = await callTool(name, args);
+        return result(id, {
+          content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+          structuredContent: data,
+        });
+      } catch (e) {
+        rpcErrorFromHandler = e;
+        return result(id, {
+          content: [{ type: "text", text: `Error: ${e.message}` }],
+          isError: true,
+        });
+      }
+    }
+    if (id !== undefined) rpcError(id, -32601, `method not found: ${method}`);
+  } catch (e) {
+    rpcErrorFromHandler = e;
+    throw e;
+  } finally {
+    finishRpc(rpcErrorFromHandler);
   }
-  if (id !== undefined) rpcError(id, -32601, `method not found: ${method}`);
 }
 
 // Optional MCP-over-HTTP endpoint for attach clients (see attach.mjs).
@@ -1221,7 +1244,11 @@ if (MCP_HTTP_PORT) {
     try {
       for await (const chunk of req) {
         body += chunk;
-        if (body.length > 4 * 1024 * 1024) throw new Error("request body too large");
+        if (body.length > 4 * 1024 * 1024) {
+          const error = new Error("request body too large");
+          error.code = "REQUEST_BODY_TOO_LARGE";
+          throw error;
+        }
       }
       const msg = JSON.parse(body);
       const bucket = queuedNotifications.splice(0);
@@ -1229,8 +1256,18 @@ if (MCP_HTTP_PORT) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(bucket));
     } catch (e) {
-      res.writeHead(400, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: String(e && e.message || e) }));
+      const detail = e && e.stack ? e.stack : (e && e.message ? e.message : String(e));
+      process.stderr.write(`[es-net-mcp] MCP HTTP request failed\n${detail}\n`);
+      if (e && e.code === "REQUEST_BODY_TOO_LARGE") {
+        res.writeHead(413, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "request body too large" }));
+      } else if (e instanceof SyntaxError) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid JSON" }));
+      } else {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "internal server error" }));
+      }
     }
   });
   server.listen(MCP_HTTP_PORT, "127.0.0.1", () => {
@@ -1253,7 +1290,9 @@ process.stdin.on("data", (chunk) => {
     try { msg = JSON.parse(line); } catch { continue; }
     const bucket = [];
     const call = rpcScope.run(bucket, () => handle(msg)).catch((e) => {
-      bucket.push({ jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32603, message: String(e && e.message || e) } });
+      const detail = e && e.stack ? e.stack : (e && e.message ? e.message : String(e));
+      process.stderr.write(`[es-net-mcp] MCP stdio request failed\n${detail}\n`);
+      bucket.push({ jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32603, message: "internal server error" } });
     }).finally(() => {
       for (const out of bucket) process.stdout.write(JSON.stringify(out) + "\n");
       stdioCalls.delete(call);
@@ -1291,6 +1330,7 @@ async function shutdown() {
   }
   try { await store.close?.(); }
   catch (e) { process.stderr.write(`[es-net-mcp] shutdown: ${e.message}\n`); process.exit(1); }
+  performance.close();
   process.exit(0);
 }
 process.on('SIGINT', shutdown);

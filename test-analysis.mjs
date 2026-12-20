@@ -61,11 +61,17 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 60);
+    assert.equal(new Set(tools).size, 61);
     assert.ok(tools.includes('get_gap_diagnostics'));
+    assert.ok(tools.includes('get_performance_diagnostics'));
     const diagnostics = (await tool('get_gap_diagnostics')).structuredContent;
     assert.equal(diagnostics.source, file ? 'sqlite' : 'memory');
     assert.equal(diagnostics.total, 0);
+    const performance = (await tool('get_performance_diagnostics')).structuredContent;
+    assert.equal(performance.rpc.slowThresholdMs, 250);
+    assert.equal(performance.tools.slowThresholdMs, 250);
+    assert.ok(Array.isArray(performance.recentRequests));
+    assert.ok(Array.isArray(performance.warnings));
     const live = (await tool('get_sample_window', { windowMs: 1800000 })).structuredContent;
     assert.equal(live.windowMs, 1800000);
     assert.equal(live.windowCoverage.historyCap, 3600);

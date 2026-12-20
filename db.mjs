@@ -278,6 +278,83 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
   // The CLI and config file enforce a 1000 ms floor; the store itself only needs
   // the deadline to be positive, so tests can drive the timeout path directly.
   const timeoutMs = Number(analysisTimeoutMs) > 0 ? Number(analysisTimeoutMs) : 60000;
+  const storeStartedAt = Date.now();
+  const operationPerf = { total: 0, slowCount: 0, maxMs: 0, durations: [], recent: [], byName: {} };
+  const analysisPerf = {
+    active: 0, maxActive: 0, total: 0, slowCount: 0, maxWaitMs: 0,
+    durations: [], waitMs: [], workerMs: [], recent: [], byName: {},
+  };
+  const percentile = (values, p) => {
+    if (!values.length) return 0;
+    const sorted = [...values].sort((a, b) => a - b);
+    const pos = (sorted.length - 1) * p;
+    const lo = Math.floor(pos), hi = Math.ceil(pos);
+    return lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+  };
+  const summarizeValues = (values) => {
+    if (!values.length) return { count: 0, meanMs: 0, p95Ms: 0, p99Ms: 0, maxMs: 0 };
+    const sum = values.reduce((n, value) => n + value, 0);
+    return {
+      count: values.length,
+      meanMs: Math.round(sum / values.length * 100) / 100,
+      p95Ms: Math.round(percentile(values, 0.95) * 100) / 100,
+      p99Ms: Math.round(percentile(values, 0.99) * 100) / 100,
+      maxMs: Math.round(Math.max(...values) * 100) / 100,
+    };
+  };
+  const recordAnalysis = ({ name, waitMs, durationMs, workerMs, error = false }) => {
+    const wait = Math.round(waitMs * 100) / 100;
+    const duration = Math.round(durationMs * 100) / 100;
+    const worker = workerMs == null ? null : Math.round(workerMs * 100) / 100;
+    analysisPerf.active = Math.max(0, analysisPerf.active - 1);
+    analysisPerf.total++;
+    if (duration >= 250) analysisPerf.slowCount++;
+    if (analysisPerf.waitMs.length >= 100) analysisPerf.waitMs.shift();
+    analysisPerf.waitMs.push(wait);
+    if (analysisPerf.durations.length >= 100) analysisPerf.durations.shift();
+    analysisPerf.durations.push(duration);
+    if (worker != null) {
+      if (analysisPerf.workerMs.length >= 100) analysisPerf.workerMs.shift();
+      analysisPerf.workerMs.push(worker);
+    }
+    const item = analysisPerf.byName[name] ?? { count: 0, slowCount: 0, totalMs: 0, maxMs: 0, maxWaitMs: 0 };
+    item.count++;
+    item.totalMs = Math.round((item.totalMs + duration) * 100) / 100;
+    item.maxMs = Math.max(item.maxMs, duration);
+    item.maxWaitMs = Math.max(item.maxWaitMs, wait);
+    if (duration >= 250) item.slowCount++;
+    analysisPerf.byName[name] = item;
+    if (analysisPerf.recent.length >= 100) analysisPerf.recent.shift();
+    analysisPerf.recent.push({ at: new Date(Date.now()).toISOString(), name,
+      waitMs: wait, durationMs: duration, workerMs: worker, slow: duration >= 250, error });
+  };
+  const observeDbOperation = (name, fn) => {
+    const started = process.hrtime.bigint();
+    const atMs = Date.now();
+    let error = null;
+    try { return fn(); }
+    catch (e) { error = e; throw e; }
+    finally {
+      const ms = Number(process.hrtime.bigint() - started) / 1e6;
+      const rounded = Math.round(ms * 100) / 100;
+      operationPerf.total++;
+      operationPerf.maxMs = Math.max(operationPerf.maxMs, rounded);
+      if (operationPerf.durations.length >= 100) operationPerf.durations.shift();
+      operationPerf.durations.push(rounded);
+      const item = operationPerf.byName[name] ?? { count: 0, slowCount: 0, totalMs: 0, maxMs: 0 };
+      item.count++;
+      item.totalMs = Math.round((item.totalMs + rounded) * 100) / 100;
+      item.maxMs = Math.max(item.maxMs, rounded);
+      if (rounded >= 250) {
+        operationPerf.slowCount++;
+        item.slowCount++;
+      }
+      operationPerf.byName[name] = item;
+      if (operationPerf.recent.length >= 100) operationPerf.recent.shift();
+      operationPerf.recent.push({ at: new Date(atMs).toISOString(), name,
+        durationMs: rounded, slow: rounded >= 250, error: !!error });
+    }
+  };
   if (!DatabaseSync) {
     return { enabled: false, reason: `node:sqlite unavailable (${SQLITE_ERROR || "unknown"}); need Node >=22.5 (>=23.4 flag-free)` };
   }
@@ -359,7 +436,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
 
     // One transaction per worker message. A failed transaction must propagate
     // to the queue owner, which retains the batch until COMMIT succeeds.
-    const writeBatch = (records) => {
+    const writeBatchInternal = (records) => {
       if (closed) throw new Error('database closed');
       let added = 0;
       db.exec('BEGIN IMMEDIATE');
@@ -398,6 +475,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       lastFlush = Date.now();
       return added;
     };
+    const writeBatch = (records) => observeDbOperation('writeBatch', () => writeBatchInternal(records));
 
     const flush = () => {
       if (!queue.length || closed) return 0;
@@ -433,7 +511,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     }, 60000);
     if (timer.unref) timer.unref();
 
-    const query = ({ fromMs, toMs, timeField, limit = 100, offset = 0, order = "desc", minIntensity = null, includeWaveform = false, maxLimit = 5000 } = {}) => {
+    const queryInternal = ({ fromMs, toMs, timeField, limit = 100, offset = 0, order = "desc", minIntensity = null, includeWaveform = false, maxLimit = 5000 } = {}) => {
       flush();
       const lim = Math.min(Math.max(Number(limit) || 100, 1), maxLimit);
       const off = Math.max(Number(offset) || 0, 0);
@@ -446,28 +524,31 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       const rows = db.prepare(sql).all(...params, lim, off);
       return rows.map((r) => mapFrame(r, includeWaveform));
     };
+    const query = (args) => observeDbOperation('query', () => queryInternal(args));
 
     // Availability scan without OFFSET: the cursor is the last (recv_at, id) the
     // caller consumed, so every page starts with an index seek on ix_frames_recv
     // instead of re-walking the preceding history. LIMIT/OFFSET is O(n^2) here:
     // on a ~370k-row history it held the event loop for ~13 s per call.
     // Returns the three raw columns the span builder needs (no waveform, no mapFrame).
-    const scanExtents = ({ fromMs, toMs, after = null, limit = 5000 }) => {
+    const scanExtentsInternal = ({ fromMs, toMs, after = null, limit = 5000 }) => {
       flush();
       const lim = Math.min(Math.max(Number(limit) || 5000, 1), 5000);
       return db.prepare(`SELECT id, recv_at, n FROM frames
         WHERE (recv_at,id) > (?,?) AND recv_at <= ? ORDER BY recv_at, id LIMIT ?`)
         .all(after?.recvAt ?? fromMs, after?.id ?? 0, toMs, lim);
     };
+    const scanExtents = (args) => observeDbOperation('scanExtents', () => scanExtentsInternal(args));
 
     // Preserve every point and peak without loading the waveform BLOBs.
-    const trendPoints = ({ fromMs, toMs }) => {
+    const trendPointsInternal = ({ fromMs, toMs }) => {
       flush();
       return db.prepare(`SELECT ts,recv_at AS t,intensity,a FROM frames WHERE recv_at >= ? AND recv_at < ?
         ORDER BY recv_at,id`).all(fromMs, toMs).map(r => ({ ...r, bucket: intensityBucket(r.intensity) }));
     };
+    const trendPoints = (args) => observeDbOperation('trendPoints', () => trendPointsInternal(args));
 
-    const stats = () => {
+    const statsInternal = () => {
       flush();
       const one = (sql, ...p) => db.prepare(sql).get(...p);
       // Separate seeks let SQLite take each edge of ix_frames_recv directly.
@@ -496,8 +577,9 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
         identityRows: idRows,
       };
     };
+    const stats = () => observeDbOperation('stats', statsInternal);
 
-    const latestIdentity = () => {
+    const latestIdentityInternal = () => {
       if (!identity) return null;
       try {
         flush();
@@ -513,6 +595,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
         };
       } catch { return null; }
     };
+    const latestIdentity = () => observeDbOperation('latestIdentity', latestIdentityInternal);
 
     const insertFrame = (d) => {
       if (closed || !d) return;
@@ -539,7 +622,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       if (!closed && st) writeStatus(st, Date.now());
     };
 
-    const gapDiagnostics = ({ from, to, kind, limit, offset }) => {
+    const gapDiagnosticsInternal = ({ from, to, kind, limit, offset }) => {
       const where = `at_ms >= ? AND at_ms < ?${kind ? ' AND kind = ?' : ''}`;
       const args = kind ? [from, to, kind] : [from, to];
       const groups = db.prepare(`SELECT kind, COUNT(*) AS n, SUM(missing_ids) AS missing
@@ -553,6 +636,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
         records: rows.map(r => JSON.parse(r.details)),
       };
     };
+    const gapDiagnostics = (args) => observeDbOperation('gapDiagnostics', () => gapDiagnosticsInternal(args));
 
     // Opt-in: only written when the user explicitly enables identity logging.
     // Holds the network/device identifiers that the redacted project omits by default.
@@ -708,7 +792,14 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       slot.worker = null;
       const job = slot.job;
       slot.job = null;
-      if (job) { clearTimeout(job.timer); job.reject(new Error(`analysis worker stopped (${reason})`)); }
+      if (job) {
+        clearTimeout(job.timer);
+        recordAnalysis({ name: job.name, waitMs: job.waitMs,
+          durationMs: Number(process.hrtime.bigint() - job.submittedAt) / 1e6,
+          workerMs: job.dispatchedAt ? Number(process.hrtime.bigint() - job.dispatchedAt) / 1e6 : null,
+          error: true });
+        job.reject(new Error(`analysis worker stopped (${reason})`));
+      }
       if (!w) return;
       try { w.terminate(); } catch { /* ignore */ }
       say(`[db] analysis worker stopped (${reason})`);
@@ -721,13 +812,24 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
         slot.worker = null;
         const job = slot.job;
         slot.job = null;
-        if (job) { clearTimeout(job.timer); job.reject(err); }
+        if (job) {
+          clearTimeout(job.timer);
+          recordAnalysis({ name: job.name, waitMs: job.waitMs,
+            durationMs: Number(process.hrtime.bigint() - job.submittedAt) / 1e6,
+            workerMs: job.dispatchedAt ? Number(process.hrtime.bigint() - job.dispatchedAt) / 1e6 : null,
+            error: true });
+          job.reject(err);
+        }
       };
-      w.on('message', ({ id, ok, result, error }) => {
+      w.on('message', ({ id, ok, result, error, durationMs: workerDurationMs }) => {
         const job = slot.job;
         if (!job || job.id !== id) return;
         clearTimeout(job.timer);
         slot.job = null;
+        const durationMs = Number(process.hrtime.bigint() - job.submittedAt) / 1e6;
+        recordAnalysis({ name: job.name, waitMs: job.waitMs,
+          durationMs, workerMs: workerDurationMs ?? (job.dispatchedAt ? Number(process.hrtime.bigint() - job.dispatchedAt) / 1e6 : null),
+          error: !ok });
         if (ok) job.resolve(result); else job.reject(new Error(error));
         if (slot.worker === w) {
           w.unref();
@@ -753,34 +855,90 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       // only the store knows; the worker receives them with the job.
       if (name === 'get_storage_forecast') { options.file = file; options.retentionDays = retentionDays; }
       flush();
-      if (file === ':memory:' && name === 'export_history') return exportRows(db, options);
-      if (file === ':memory:') return analyze(db, name, options);
+      if (file === ':memory:' && name === 'export_history') {
+        return observeDbOperation('exportHistoryMemory', () => exportRows(db, options));
+      }
+      if (file === ':memory:') {
+        return observeDbOperation(`analysis:${name}`, () => analyze(db, name, options));
+      }
       // Least busy slot: a slow scan only delays the calls queued behind it.
       let slot = slots[0];
       for (const candidate of slots) if (candidate.depth < slot.depth) slot = candidate;
       slot.depth++;
+      analysisPerf.active++;
+      analysisPerf.maxActive = Math.max(analysisPerf.maxActive, analysisPerf.active);
+      const submittedAt = process.hrtime.bigint();
       const task = slot.chain.then(() => new Promise((resolve, reject) => {
-        if (closed) return reject(new Error('database closed'));
+        if (closed) {
+          const wait = Number(process.hrtime.bigint() - submittedAt) / 1e6;
+          recordAnalysis({ name, waitMs: wait, durationMs: wait, workerMs: null, error: true });
+          return reject(new Error('database closed'));
+        }
         if (slot.idle) { clearTimeout(slot.idle); slot.idle = null; }
         const id = nextJobId++;
+        const waitMs = Number(process.hrtime.bigint() - submittedAt) / 1e6;
+        analysisPerf.maxWaitMs = Math.max(analysisPerf.maxWaitMs, waitMs);
         const timer = setTimeout(() => {
           const job = slot.job;
           if (!job || job.id !== id) return;
           slot.job = null;
+          recordAnalysis({ name: job.name, waitMs: job.waitMs,
+            durationMs: Number(process.hrtime.bigint() - job.submittedAt) / 1e6,
+            workerMs: job.dispatchedAt ? Number(process.hrtime.bigint() - job.dispatchedAt) / 1e6 : null,
+            error: true });
           job.reject(new Error(`analysis timed out after ${timeoutMs} ms (${name})`));
           // The worker cannot report anything useful any more, so recycle it and
           // let the next call start from a clean reader instead of a stuck one.
           stopSlot(slot, 'timeout');
         }, timeoutMs);
         // A deadline must fire even when nothing else keeps the loop alive.
-        slot.job = { id, resolve, reject, timer };
+        const dispatchedAt = process.hrtime.bigint();
+        slot.job = { id, resolve, reject, timer, name, submittedAt, dispatchedAt, waitMs };
         try { const w = ensureWorker(slot); w.ref(); w.postMessage({ id, name, options }); }
-        catch (e) { slot.job = null; clearTimeout(timer); reject(e); }
+        catch (e) {
+          slot.job = null;
+          clearTimeout(timer);
+          recordAnalysis({ name, waitMs,
+            durationMs: Number(process.hrtime.bigint() - submittedAt) / 1e6,
+            workerMs: null, error: true });
+          reject(e);
+        }
       }));
       const settle = () => { slot.depth--; };
       task.then(settle, settle);
       slot.chain = task.catch(() => {});
       return task;
+    };
+
+    const performanceStatus = () => {
+      const operationSummary = summarizeValues(operationPerf.durations);
+      const queueDepth = slots.reduce((n, slot) => n + Math.max(0, slot.depth - (slot.job ? 1 : 0)), 0);
+      return {
+        uptimeMs: Date.now() - storeStartedAt,
+        operations: {
+          ...operationSummary,
+          slowCount: operationPerf.slowCount,
+          recent: [...operationPerf.recent].reverse().slice(0, 50),
+          byName: operationPerf.byName,
+        },
+        analysis: {
+          configuredWorkers: workers,
+          active: analysisPerf.active,
+          maxActive: analysisPerf.maxActive,
+          queueDepth,
+          busySlots: slots.filter(slot => !!slot.job).length,
+          idleSlots: slots.filter(slot => !slot.worker).length,
+          total: analysisPerf.total,
+          slowCount: analysisPerf.slowCount,
+          maxWaitMs: Math.round(analysisPerf.maxWaitMs * 100) / 100,
+          wait: summarizeValues(analysisPerf.waitMs),
+          duration: summarizeValues(analysisPerf.durations),
+          worker: summarizeValues(analysisPerf.workerMs),
+          recent: [...analysisPerf.recent].reverse().slice(0, 50),
+          byName: analysisPerf.byName,
+          timeoutMs,
+        },
+      };
     };
 
     const close = () => {
@@ -801,7 +959,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       insertFrame, insertStatus, insertIdentity, latestIdentity, flush, query, scanExtents, stats, prune, trendPoints,
       insertEvents, listEvents, getEvent, replayEvent,
       pruneEvents,
-      export: options => { flush(); return exportRows(db, { ...options, identity }); }, runAnalysis, close,
+      export: options => { flush(); return exportRows(db, { ...options, identity }); }, runAnalysis, performanceStatus, close,
     };
   } catch (e) {
     say(`[db] open failed: ${e && e.message || e} (persistence disabled)`);

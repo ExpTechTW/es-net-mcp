@@ -32,6 +32,25 @@ const waitHealth = async () => {
 };
 assert.ok(await waitHealth(), `daemon /health not reachable\n${daemonErr}`);
 
+const invalidJson = await fetch(`http://127.0.0.1:${port}/mcp`, {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: '{',
+});
+assert.equal(invalidJson.status, 400, 'malformed JSON is 400');
+assert.deepEqual(await invalidJson.json(), { error: 'invalid JSON' });
+
+const oversized = await fetch(`http://127.0.0.1:${port}/mcp`, {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: ' '.repeat(4 * 1024 * 1024 + 1),
+});
+assert.equal(oversized.status, 413, 'oversized requests are 413');
+assert.deepEqual(await oversized.json(), { error: 'request body too large' });
+
+const internal = await fetch(`http://127.0.0.1:${port}/mcp`, {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: 'null',
+});
+assert.equal(internal.status, 500, 'unexpected server errors are 500');
+assert.deepEqual(await internal.json(), { error: 'internal server error' });
+
 const bridge = spawn(process.execPath, [server, "--attach", `http://127.0.0.1:${port}`],
   { stdio: ["pipe", "pipe", "pipe"] });
 const lines = readline.createInterface({ input: bridge.stdout });

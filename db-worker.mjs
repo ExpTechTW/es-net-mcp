@@ -9,6 +9,7 @@ const { enabled, path, identity, engine, reason } = store;
 parentPort.postMessage({ ready: { enabled, path, identity, engine, reason } });
 if (!enabled) parentPort.close();
 else parentPort.on('message', async ({ id, method, args }) => {
+  const started = process.hrtime.bigint();
   try {
     let result;
     switch (method) {
@@ -17,11 +18,13 @@ else parentPort.on('message', async ({ id, method, args }) => {
       case 'stats': case 'query': case 'scanExtents': case 'trendPoints':
       case 'latestIdentity': case 'writeBatch': case 'gapDiagnostics': case 'close':
         result = store[method](...args); break;
+      case 'performanceStatus': result = store.performanceStatus?.() ?? null; break;
       default: throw new Error('Unknown database operation');
     }
-    parentPort.postMessage({ id, result });
+    parentPort.postMessage({ id, result, durationMs: Number(process.hrtime.bigint() - started) / 1e6 });
   } catch (error) {
-    parentPort.postMessage({ id, error: error.message, errcode: error.errcode });
+    parentPort.postMessage({ id, error: error.message, errcode: error.errcode,
+      durationMs: Number(process.hrtime.bigint() - started) / 1e6 });
   } finally {
     if (method === 'close') parentPort.close();
   }

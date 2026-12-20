@@ -281,6 +281,12 @@ assert.ok(events2.count >= 1, "a concurrent detect_events still sees its window"
 assert.equal(quality2.frames, 61);
 assert.equal((await sched.runAnalysis("get_history_stats", window)).frames, statsOnly.frames,
   "the store keeps serving after concurrent calls");
+sched.flush();
+const performance = sched.performanceStatus();
+assert.ok(performance.operations && performance.analysis);
+assert.equal(performance.analysis.configuredWorkers, 2);
+assert.ok(performance.analysis.total >= 3);
+assert.ok(Array.isArray(performance.analysis.recent));
 sched.close();
 
 // A job that overruns its deadline is rejected instead of hanging the caller; a

@@ -70,11 +70,19 @@ async function waitUntil(check, message) {
 async function suite() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-live-'));
   const file = path.join(dir, 'live.db');
+  const mcpProbe = http.createServer();
+  const mcpPort = await new Promise((resolve, reject) => {
+    mcpProbe.once('error', reject);
+    mcpProbe.listen(0, '127.0.0.1', () => {
+      const port = mcpProbe.address().port;
+      mcpProbe.close(() => resolve(port));
+    });
+  });
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL(import.meta.url), {
     stdin: true, stdout: true, stderr: true, transferList: [port2],
     argv: ['--db', file, '--db-retention-days', '0',
-      '--history-cap', '3', '--stall-ms', '1000', '--no-redact'],
+      '--history-cap', '3', '--stall-ms', '1000', '--no-redact', '--mcp-port', String(mcpPort)],
     workerData: { mock: true, control: port2 },
   });
   worker.stderr.setEncoding('utf8');
@@ -96,6 +104,29 @@ async function suite() {
   };
   try {
     await waitConnected(rpc);
+
+    // 0. MCP-over-HTTP must redact implementation details from external errors.
+    const health = await waitUntil(async () => {
+      try { const r = await fetch(`http://127.0.0.1:${mcpPort}/health`); return r.ok ? r : null; }
+      catch { return null; }
+    }, 'MCP HTTP endpoint never became ready');
+    assert.equal(health.status, 200);
+    const invalidJson = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{',
+    });
+    assert.equal(invalidJson.status, 400);
+    assert.deepEqual(await invalidJson.json(), { error: 'invalid JSON' });
+    const oversized = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: ' '.repeat(4 * 1024 * 1024 + 1),
+    });
+    assert.equal(oversized.status, 413);
+    assert.deepEqual(await oversized.json(), { error: 'request body too large' });
+    const internal = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: 'null',
+    });
+    assert.equal(internal.status, 500);
+    assert.deepEqual(await internal.json(), { error: 'internal server error' });
 
     const base = Date.parse('2026-01-02T00:00:00Z');
     // 1. A full ring must not stop stream_samples from collecting new frames.
@@ -287,9 +318,14 @@ async function suite() {
     assert.equal(status.counts.raised, 1, 'three loud frames inside one cooldown raise a single alert');
     assert.ok(status.counts.suppressed >= 1, 'the rest of the burst is suppressed by the cooldown');
     assert.equal(status.counts.notified, 1);
-    assert.equal(notifications.filter((msg) => msg.method === 'notifications/message').length, 1,
-      'the alert must reach the client as a notification');
-    const notice = notifications.find((msg) => msg.method === 'notifications/message');
+    const httpNotification = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 9901, method: 'ping' }),
+    });
+    assert.equal(httpNotification.status, 200);
+    const httpMessages = await httpNotification.json();
+    const notice = httpMessages.find((msg) => msg.method === 'notifications/message');
+    assert.ok(notice, 'the alert must reach an HTTP client as a queued notification');
     assert.equal(notice.params.level, 'warning');
     assert.equal(notice.params.data.type, 'vibration_alert');
     assert.ok(notice.params.data.pga >= 10);
@@ -394,12 +430,13 @@ async function suite() {
     assert.equal((await callTool(rpc, 'get_connection_status')).db.writer.pendingFrames, 0);
     console.log(`OK SQLite lock recovery: ${drained.count} frames, ordered, no loss or duplicates`);
 
-    // EOF on the stdio server must drain the tail without a final read call.
+    // An HTTP daemon intentionally ignores stdio EOF. Ask it to handle SIGTERM
+    // through the loopback control channel and verify that shutdown drains the tail.
     await waitConnected(rpc);
     push();
     await waitStatus(rpc, s => s.resume.lastFrameId === last, 'shutdown frame never arrived');
     const exit = new Promise(resolve => worker.once('exit', resolve));
-    worker.stdin.end();
+    device.postMessage({ type: 'shutdown' });
     assert.equal(await exit, 0);
     const check = new DatabaseSync(file, { readOnly: true });
     try { assert.equal(check.prepare('SELECT frame_id FROM frames ORDER BY id DESC LIMIT 1').get().frame_id, last); }
@@ -438,6 +475,8 @@ async function fakeServer(control) {
       if (msg.close) for (const listener of listeners) listener.drop();
     } else if (msg.type === 'push') {
       for (const listener of listeners) listener.send(sseFrame(msg));
+    } else if (msg.type === 'shutdown') {
+      process.emit('SIGTERM');
     }
   });
 

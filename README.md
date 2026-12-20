@@ -213,6 +213,12 @@ oled_sleep=1&buzz1=2&buzz2=4
 
 另外記錄 `missing_id`、`duplicate`、`sequence_anomaly`、`decode_error`、`boot_change`、`stall`、`disconnect` 及執行緒異常退出。`atMs` 為 Unix 毫秒。`endpoint` 只記端點順序，診斷不保存 URL、boot ID、網路識別欄位或原始波形。
 
+### 效能診斷
+
+`get_performance_diagnostics` 是唯讀診斷工具，支援 `limit`（預設 20、最多 200）與 `slowOnly`（只列出慢於 250 ms 的 RPC／工具呼叫）。它分別回傳：主執行緒事件迴圈 lag 與 timer lag、`process.cpu`/記憶體，MCP/RPC 與工具的 mean/p50/p95/p99/max、最近呼叫及依工具統計，SSE 訊息從接收執行緒的時間戳到主執行緒處理的分派延遲，SQLite writer 的批次、佇列等待、重試與淘汰，以及 DB worker/分析 worker 的活躍度、佇列深度、等待與執行時間。資料只保留最近的環形緩衝，不會把參數、身分欄位或波形寫進 SQLite。
+
+判讀高負載變慢時先看：`eventLoop.p95Ms` 是否有尖峰、`rpc.p95Ms` 是否和 `tools.p95Ms` 同步上升、`sseDispatch.p95Ms` 是否追上幀率、`db.writer.oldestPendingMs/retries/droppedFrames` 是否升高，以及 `db.db.analysis.queueDepth/busySlots/maxWaitMs` 是否持續大於零。若事件迴圈 lag 正常但分析 worker 有等待，表示瓶頸在分析 worker pool；若 DB worker round-trip 正常但 writer `lastBatchMs` 或 `retries` 區間變慢，表示鎖競爭或磁碟提交較慢；若三者都正常但單次工具 p95 上升，則針對 `recentRequests` 和 `db.operations.byName` 找出是哪個工具／SQL 操作。
+
 ## 工具
 
 | 工具 | 說明 |
@@ -236,6 +242,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_polarization` | 三軸頻譜極化：各頻段的直線度、平面性與主要運動的方位角／入射角 |
 | `get_connection_status` | SSE 連線狀態、錯誤、幀計數（URL/bootId 預設遮罩）；`resume` 回報續傳請求、補回幀數、遺漏 id 數與 boot 變更 |
 | `get_gap_diagnostics` | 查詢接收跳號、時間間隔、重連、解碼與寫入異常，支援 SQLite 歷史和即時 RAM 紀錄 |
+| `get_performance_diagnostics` | 主執行緒事件迴圈、MCP/RPC 與工具延遲、SSE 分派、SQLite 寫入佇列、DB worker 與分析 worker 等待／執行時間；回傳慢請求、警告與建議，不會寫入資料庫 |
 | `get_dashboard` | **官網儀表板全部指標一次帶走**：頂部狀態、六個指標磚、波形 RMS/峰值、震度歷史（環不足時自動從 SQLite 補回，`historyCoverage` 標示來源與覆蓋率）、網路（auth/PHY/TX power/斷線原因）、系統（heap 細項/任務）、感測器與時間（傾斜/時鐘漂移/延遲）、電源與串流計數 |
 | `query_history` | 查本地 SQLite 歷史（重啟不消失）：時間區間內的每幀 intensity/PGA/RMS/峰值，可選帶原始 x/y/z 波形 |
 | `export_history` | 把歷史匯出成 CSV、JSONL 或 **miniSEED** 檔，回傳 `path`、`rows`、`bytes`。未指定 `path` 時寫入系統暫存目錄 |
@@ -280,7 +287,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 
 ### 歷史分析範例
 
-以上 29 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+以上 30 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
 
@@ -530,6 +537,8 @@ npx -y es-net-mcp@1.16.0 --attach http://127.0.0.1:3031
 curl http://127.0.0.1:3031/health
 # {"ok":true,"pid":12345,"version":"1.16.0","uptimeS":3600}
 ```
+
+HTTP `/mcp` 不會把例外訊息、stack trace、SQL 或伺服器路徑回傳給客戶端。格式錯誤回 400 `invalid JSON`，超過 4 MB 回 413 `request body too large`，其他伺服器內部例外回 500 `internal server error`；完整例外只記在 daemon 的 stderr。
 
 daemon 沒起來時，attach 會對每個請求回 JSON-RPC 錯誤（`-32000 es-net daemon unreachable`），不會靜默失敗。
 
