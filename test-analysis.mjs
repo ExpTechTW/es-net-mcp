@@ -1213,6 +1213,7 @@ async function testPowerNetworkDigest() {
       const at = start + i * 30000;
       seed.insertFrame({ receivedAt: at, ts: at, frameId: i, x: [i === 30 ? 12 : 1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
     }
+    seed.insertFrame(frame(60, 1, { receivedAt: -1, ts: -1 }));
     seed.close();
     // Status rows are written at Date.now(), so history is seeded on a second
     // connection the same way the restart fixtures do it.
@@ -1223,11 +1224,18 @@ async function testPowerNetworkDigest() {
       const at = start + m * 60000;
       const vin = m >= 60 && m < 63 ? 4.2 : 5.0;
       const rssi = m >= 120 && m < 125 ? -88 : -60;
-      status.run(at, m === 100 ? 10 : 100 + m * 60, rssi, vin, 0.18);
+      const uptime = m < 100 ? 100 + m * 60 : 10 + (m - 100) * 60;
+      status.run(at, m === 40 ? null : uptime, rssi, vin, 0.18);
     }
+    const profileStart = start + 180 * 60000;
+    status.run(profileStart, 4810, -88, 4.5, 0.18);
+    status.run(profileStart + 60000, 4870, -60, 5.2, 0.19);
+    status.run(profileStart + 120000, 4930, -88, 4.5, 0.2);
+    status.run(profileStart + 180000, 4990, null, null, 0.22);
     const gap = raw.prepare('INSERT INTO gap_log (at_ms, kind, missing_ids, details) VALUES (?,?,?,?)');
     gap.run(start + 90 * 60000, 'disconnect', 0, JSON.stringify({ reason: 'timeout' }));
     gap.run(start + 91 * 60000, 'stall', 2, JSON.stringify({}));
+    gap.run(profileStart + 240000, 'receiver_stopped', 0, '{}');
     raw.close();
 
     const store = openStoreSafe({ dbPath: file, retentionDays: 0 });
@@ -1236,7 +1244,7 @@ async function testPowerNetworkDigest() {
       const power = await store.runAnalysis('get_power_profile', { ...range, buckets: 6 });
       assert.equal(power.statusRows, 180);
       assert.equal(power.buckets.length, 6);
-      assert.equal(power.buckets[0].current.mean, 0.18);
+      assert.deepEqual(power.buckets[0].current, { mean: 0.18, min: 0.18, max: 0.18 });
       assert.equal(power.buckets[2].voltage.min, 4.2, 'the third bucket holds the brownout');
       assert.equal(power.brownouts.count, 1);
       assert.equal(power.brownouts.longestMs, 180000);
@@ -1264,6 +1272,29 @@ async function testPowerNetworkDigest() {
       assert.ok(!strict.warnings.includes('weak_signal'));
       assert.ok(strict.warnings.includes('reconnects'));
 
+      const short = { from: profileStart, to: profileStart + 120001, buckets: 3 };
+      const shortPower = await store.runAnalysis('get_power_profile', short);
+      const shortNetwork = await store.runAnalysis('get_network_profile', short);
+      for (const profile of [shortPower, shortNetwork]) {
+        assert.deepEqual(profile.buckets.map(b => Date.parse(b.from) - profileStart), [0, 40001, 80001]);
+      }
+      for (const windows of [shortPower.brownouts, shortNetwork.weakWindows]) {
+        assert.equal(windows.count, 2, 'a normal reading separates threshold windows');
+        assert.deepEqual(windows.list.map(w => w.durationMs), [60000, 1]);
+        assert.equal(windows.list[1].to, new Date(short.to).toISOString());
+      }
+      const unstable = await store.runAnalysis('get_power_profile', { ...short, lowVoltage: 4 });
+      assert.equal(unstable.level, 'warning');
+      assert.deepEqual(unstable.warnings, ['unstable_voltage']);
+      const currentOnly = await store.runAnalysis('get_power_profile', { from: profileStart + 180000, to: profileStart + 181000 });
+      assert.equal(currentOnly.statusRows, 1);
+      assert.equal(currentOnly.voltageRange, null);
+      assert.deepEqual(currentOnly.buckets[0].current, { mean: 0.22, min: 0.22, max: 0.22 });
+      const stop = await store.runAnalysis('get_network_profile', { from: profileStart + 240000, to: profileStart + 241000 });
+      assert.equal(stop.receiverStops, 1);
+      assert.equal(stop.level, 'warning');
+      assert.deepEqual(stop.warnings, ['no_status', 'receiver_stopped']);
+
       const digest = await store.runAnalysis('get_daily_digest', { ...range, frameMs: 30000 });
       assert.equal(digest.dayCount, 1);
       assert.equal(digest.totals.frames, 60);
@@ -1273,6 +1304,7 @@ async function testPowerNetworkDigest() {
       assert.equal(digest.totals.gapIncidents, 2);
       assert.equal(digest.totals.missingIds, 2);
       const day = digest.days[0];
+      assert.equal(day.date, date, 'use the local day label even when its UTC start was the previous date');
       assert.equal(day.frames, 60);
       assert.equal(day.coveragePct, 16.67, '60 frames against the 360 expected in three hours');
       assert.equal(day.maxPga, 12);
@@ -1282,6 +1314,16 @@ async function testPowerNetworkDigest() {
       assert.ok(day.warnings.includes('gaps'));
       assert.equal(digest.worstDay.date, day.date);
       assert.equal(digest.level, 'warning');
+
+      const utcDigest = await store.runAnalysis('get_daily_digest', {
+        from: start, to: start + 120000, frameMs: 500, utcOffsetMinutes: 0,
+      });
+      assert.equal(utcDigest.days[0].date, '2024-12-31');
+      assert.equal(utcDigest.level, 'warning');
+      assert.deepEqual(utcDigest.warnings, ['low_coverage']);
+      const epoch = await store.runAnalysis('get_daily_digest', { from: -2, to: 1, utcOffsetMinutes: 0 });
+      assert.deepEqual(epoch.days.map(d => [d.date, d.frames]), [['1969-12-31', 1], ['1970-01-01', 0]]);
+      await assert.rejects(store.runAnalysis('get_daily_digest', { from: start, to: start + 367 * 86400000 }), /366 local days/);
 
       const emptyRange = { from: start + 30 * 86400000, to: start + 31 * 86400000 };
       const noPower = await store.runAnalysis('get_power_profile', { ...emptyRange, buckets: 4 });

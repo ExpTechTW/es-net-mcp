@@ -286,8 +286,8 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_recording_segments` | 連續錄製區段：依允許的最大間隔把有效幀切成一段段，附最長一段、各段幀數與樣本數，以及區間被覆蓋的百分比 |
 | `get_data_recovery` | 彙整 `gap_log` 的缺號、重連、停滯、解碼失敗與寫入重試，並用實際落庫的重播幀核對缺號是否補回 |
 | `get_restart_impact` | 由狀態歷史的運行秒數下降找出裝置重啟，對照重啟後下一幀；觀察時間尚未超過寬限期的重啟標為等待中 |
-| `get_power_profile` | 電源供應的逐段統計：電壓與電流的平均／最小／最大，低於 `lowVoltage` 時列出低電壓區段與電壓穩定度 |
-| `get_network_profile` | WiFi 訊號品質：逐段 RSSI 平均／P50／P95，弱訊號區段，以及接收端記錄的斷線與停滯次數 |
+| `get_power_profile` | 逐段統計電壓與電流的平均／最小／最大，列出電壓小於或等於 `lowVoltage` 的區段及各段均值的極差 |
+| `get_network_profile` | 逐段統計 Wi-Fi RSSI、列出弱訊號區段，並統計接收端的斷線、停滯與停止事件 |
 | `get_daily_digest` | 每個當地日期一列的每日摘要：幀數、有效幀與覆蓋率、最大 PGA、觸發數、已存事件、重啟與缺口 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
@@ -493,11 +493,13 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 
 **站點健康**
 
-`get_power_profile` 讀 `status_log` 的 `vin`／`iin`，把區間等分成 `buckets`（預設 48）段，逐段回報電壓與電流的 `mean`／`min`／`max`，並把低於 `lowVoltage`（預設 4.5）的列合併成連續區段：相距不超過兩分鐘視為同一段，`durationMs` 含最後一列的一分鐘。`brownouts` 給區段數、最長一段與依長度排序的前 `limit` 段；`voltageRange` 給整段的最小／最大／極差。電壓均值極差超過 0.5 時回報 `unstable_voltage`，有低電壓區段回報 `brownout`（`level` 為 `warning`），完全沒有狀態列回報 `no_status`。狀態列每分鐘一列，因此低電壓的持續時間最多只能精確到分鐘。
+`get_power_profile` 與 `get_network_profile` 將查詢區間等分成 `buckets`（預設 48）段，只列出有讀數的段。`bucketMs` 是每段的理論寬度，可包含小數。低電壓與弱訊號讀數相距不超過兩分鐘時可併成一段，期間若出現正常讀數就結束該段。異常區段的 `to` 為最後一筆異常讀數後一分鐘或查詢上界，取較早者。`durationMs` 依 `from` 和 `to` 計算，反映每分鐘一次的狀態取樣。
 
-`get_network_profile` 同樣切段，對 `status_log.rssi` 做逐段 `mean`／`p50`／`p95`／`min`／`max`（P50、P95 用最近秩法），並把 ≤ `weakRssi`（預設 −80 dBm）的列合併成弱訊號區段。`gap_log` 中 `disconnect`／`stall`／`receiver_stopped` 的次數分別列為 `disconnects`／`stalls`／`receiverStops`，對應 `reconnects`／`receiver_stalls` 警示。`level` 在完全沒有狀態列時為 `unknown`，有任一警示為 `warning`。刻意不讀 `net_log`：它含 SSID／BSSID 等身分欄位，只有 `--db-identity` 時才存在且受脫敏控制。
+`get_power_profile` 讀取 `status_log` 的 `vin` 和 `iin`，分別統計 `mean`、`min` 和 `max`。只有電流讀數的列也會納入。`brownouts` 統計電壓小於或等於 `lowVoltage`（預設 4.5）的區段，回報區段數、最長時長，以及按長度排序的前 `limit` 段。`voltageRange` 是各段電壓均值的最小值、最大值與極差。低電壓區段和極差超過 0.5 分別觸發 `brownout` 和 `unstable_voltage`，任一警示都會將 `level` 設為 `warning`。完全沒有電壓或電流讀數時回報 `no_status`。
 
-`get_daily_digest` 依 `utcOffsetMinutes`（預設 480）把區間切成當地日，每天一列：`frames`、`validFrames`、`coveragePct`（有效幀對 `frameMs` 預期的百分比，最高 100%）、`maxPga`、`triggeredFrames`（PGA ≥ `threshold`）、`events`（以 `start_at` 落在該日計）、`restarts`（`uptime_s` 下降）、`gapIncidents` 與 `missingIds`（來自 `gap_log`）。區間邊緣的日期只按實際查詢到的部分計算覆蓋率，不會被整日長度稀釋。每日的 `warnings` 有 `no_frames`、`low_coverage`（低於 95%）、`restart`、`gaps`；回傳另附 `totals`、`worstDay`（覆蓋率最低且有幀的一天）與整體 `warnings`（`no_frames`／`days_without_frames`／`restarts`／`gaps`）。沒有 `events`／`gap_log` 表時以空值計，不報錯。
+`get_network_profile` 逐段統計 `status_log.rssi` 的 `mean`、`p50`、`p95`、`min` 和 `max`，其中分位數採最近秩法。RSSI 小於或等於 `weakRssi`（預設 −80 dBm）時列入弱訊號區段。`gap_log` 的 `disconnect`、`stall` 和 `receiver_stopped` 分別列為 `disconnects`、`stalls` 和 `receiverStops`，對應 `reconnects`、`receiver_stalls` 和 `receiver_stopped` 警示。有弱訊號區段或接收端異常就回報 `level: warning`。缺少 RSSI 讀數時也會回報 `no_status`。這個工具使用數值狀態和接收端診斷，可在 `--db-identity` 關閉時使用。
+
+`get_daily_digest` 依 `utcOffsetMinutes`（預設 480）彙整最多 366 個當地日。`date` 是當地日期，`from` 和 `to` 是每天實際納入查詢的 UTC 起訖時間。每列回報 `frames`、`validFrames`、`coveragePct`（有效幀除以 `frameMs` 推算的預期幀數，最高 100%）、`maxPga`、`triggeredFrames`（PGA ≥ `threshold`）、`events`（以 `start_at` 落在哪一天計算）、`restarts`（略過缺少 `uptime_s` 的列）、`gapIncidents` 和 `missingIds`。每日覆蓋率低於 95% 且有幀時，當日與整體 `warnings` 都包含 `low_coverage`。整體結果另附 `totals` 和 `worstDay`（有幀且覆蓋率最低的一天）。缺少 `events` 或 `gap_log` 表時，對應的計數為零。
 
 每一幀 DATA 在 SQLite 存一列，STATUS 按接收當下的分鐘存一列。主執行緒收到解碼結果就更新 RAM、串流訂閱和 PGA 告警。SQLite 的波形打包、批次交易和保留期清理在獨立執行緒執行。即使 SQLite 在等待寫鎖，`get_sample_window`、`get_latest_samples` 和 `get_connection_status` 仍可使用。啟動後 RAM 從空白開始，預設保留 30 分鐘，最多 3,600 幀，密集補送或自訂較小的 `--history-cap` 會縮短可用時間。
 
