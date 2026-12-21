@@ -451,9 +451,9 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 
 **時段比較與門檻**
 
-`compare_periods` 用同一組參數比較兩個時段：第一段是 `from`／`to`，第二段從 `compareFrom` 起算，`compareTo` 預設與第一段等長。兩段各自回報幀數、樣本數、PGA 與合成 RMS 分位數、峰值時間、強度與觸發幀數，另附 `delta`（`p95Ratio`、`maxPgaRatio`、`vectorRmsP95Ratio`、`p95ChangePct`）與 `level`。`level` 以 P95 變化 ±20% 為界回報 `louder`／`quieter`／`similar`，資料不足時為 `unknown`；這是描述性標籤，不是偵測判定。警示包括 `no_frames_in_first_period`、`no_frames_in_second_period`、`periods_overlap`、`periods_differ_in_length`（兩段長度差超過一成）與 `large_frames_excluded`。`includeCoverage: true` 會多跑一次品質掃描並附上缺口、缺號與重複幀數。`maxPga` 同時限制計數與分位數，兩段才不會一段含大振動、另一段不含。
+`compare_periods` 用同一組參數比較兩個時段。第一段是 `from`／`to`，第二段從 `compareFrom` 起算，`compareTo` 預設與第一段等長。兩段各自回報幀數、樣本數、PGA 與合成 RMS 分位數、峰值時間、強度與觸發幀數，另附 `delta`（`p95Ratio`、`maxPgaRatio`、`vectorRmsP95Ratio`、`p95ChangePct`）。`level` 以 P95 變化 ±20% 為界回報 `louder`／`quieter`／`similar`。任一段沒有有效幀，或第一段的 P95 為零時，`p95ChangePct` 為 `null`，`level` 為 `unknown`。警示包括 `no_frames_in_first_period`、`no_frames_in_second_period`、`periods_overlap`、`periods_differ_in_length`（兩段長度差超過一成）與 `large_frames_excluded`。`includeCoverage: true` 會多跑一次品質掃描並附上缺口、缺號與重複幀數。`maxPga` 同時限制兩段的計數與分位數。
 
-`get_adaptive_threshold` 從區間內的有效幀推估「比背景高多少才值得觸發」。兩條規則並存：`quantile`（預設 0.99）乘上 `margin`（預設 2），以及 `p50 + margin × (p95 − p50)`；前者優先，`recommendedSource` 說明最後採用哪一條。`minThreshold` 是下限（採用時回報 `minimum_applied`），`maxPga` 可先把大幅振動排除在背景之外。`triggerEstimate` 與 `currentThreshold` 分別估算建議門檻與現行門檻在同期間會觸發幾幀、占多少百分比。警示包括 `no_frames`、`few_frames`（少於 100 幀）、`background_dominated_by_peaks`（P99 已接近最大值，背景被峰值主導）、`recommendation_at_or_below_noise` 與 `threshold_triggers_too_often`（會觸發超過 5% 的幀）。`suggestion` 直接給出可用的 `set_alert_rule` 參數，要不要套用由呼叫端決定。
+`get_adaptive_threshold` 從區間內的有效幀推估「比背景高多少才值得觸發」。兩條規則並存：`quantile`（預設 0.99）乘上 `margin`（預設 2），以及 `p50 + margin × (p95 − p50)`；前者優先，`recommendedSource` 說明最後採用哪一條。`minThreshold` 是下限（採用時回報 `minimum_applied`）。`triggerEstimate` 與 `currentThreshold` 分別估算建議門檻與現行門檻會觸發幾幀、占多少百分比。設了 `maxPga` 時，超過上限的幀會同時排除於背景估計、觸發幀數與百分比的分母。警示包括 `no_frames`、`few_frames`（少於 100 幀）、`background_dominated_by_peaks`（P99 已接近最大值，背景被峰值主導）、`recommendation_at_or_below_noise` 與 `threshold_triggers_too_often`（會觸發超過 5% 的幀）。`suggestion` 直接給出可用的 `set_alert_rule` 參數，要不要套用由呼叫端決定。
 
 **訊號品質**
 
@@ -471,13 +471,13 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 
 `get_noise_spectrum_pdf` 把區間切成 `windows`（預設 48，最多 192）個等長視窗，每個視窗算一次三軸頻譜，然後對固定頻帶 `0.1–1`、`1–5`、`5–10`、`10–25` Hz 各取一個**絕對能量**，逐頻帶回報 `mean`／`p50`／`p90`／`p99`／`max` 與 `spreadP99P50`（P99 相對中位數的倍數）。中位數高的頻帶是平常就在吵的（例如持續的機械或風扇），中位數低但展寬大的頻帶則是偶爾才被激發——這兩種在只看平均值的 `get_spectrum` 裡長得一樣。與 `get_spectrum` 的差別是它回報的是單一時窗的 PSD 形狀，這裡回報的是整個區間內每個頻帶的分布。
 
-`get_data_presence_map` 把區間等分成 `buckets`（預設 60，最多 2,000）段，逐段給 `frames`（所有落庫的列）、`valid`（有效幀）、`waveform`（帶波形的列）、`samples`，以及 `framesPct`（對 `bucketMs / frameMs` 的預期幀數取百分比，最高 100%）與 `waveformPct`（帶波形的列占該段幀數的比例）。`summary` 給空段數、空段百分比與最長連續空段（`longestEmptyBuckets`／`longestEmptyMs`／`longestEmptyFrom`）。沒資料的段標記 `empty`，空段超過一成回報 `many_empty_buckets`，全部皆空則回報 `no_frames` 且 `level: unknown`。與 `check_data_quality` 的分工：那支統計整段的缺口與覆蓋率總量，這支給的是可以畫成熱圖、能直接指認「哪一段真的沒有資料」的逐段結果。
+`get_data_presence_map` 把區間等分成 `buckets`（預設 60，最多 2,000）段，段數最多等於區間的毫秒數。`bucketMs` 是理論段寬，可包含小數。每段的 `from` 包含在內、`to` 不包含在內，尾段的 `to` 與查詢上界一致。各段回報 `frames`（所有落庫的列）、`valid`（有效幀）、`waveform`（帶波形的列）、`samples`、`framesPct`（實際幀數除以該段依 `frameMs` 推算的預期幀數，最高 100%）與 `waveformPct`（帶波形的列占該段幀數的比例）。`summary` 給空段數、空段百分比與最長連續空段（`longestEmptyBuckets`／`longestEmptyMs`／`longestEmptyFrom`）。沒資料的段標記 `empty`，空段超過一成回報 `many_empty_buckets`，全部皆空則回報 `no_frames` 且 `level: unknown`。
 
-`get_event_similarity` 讀 `events` 表裡最近 `limit`（預設 10，最多 20）筆已存事件，對每筆取它幀列範圍內最多 200 幀的波形，算三軸合成頻譜後重採樣成 `bins`（預設 8）個等寬頻帶並正規化成占比，再兩兩算餘弦相似度。相似度大於等於 `minSimilarity`（預設 0.9）的配對列在 `pairs`，並用連通分量分成 `groups`（A 像 B、B 像 C 時三筆同組，即使 A 與 C 低於門檻），其餘列在 `ungrouped`。每筆事件另附 `centroidHz`、`peakFrequencyHz`、`totalEnergy` 與 `sampleRateHz`（由幀數與時間跨度推得）。事件表不存在、沒有事件或只有一筆可用波形時不會報錯，改回報 `no_events_table`／`no_events`／`too_few_events` 並讓 `level` 為 `unknown`。**相似只代表頻譜形狀接近，不代表同一來源**：單站無法定位，形狀相似也可能是同一類環境噪音。
+`get_event_similarity` 依事件開始時間套用 `from`（含）與 `to`（不含），再從符合條件的已存事件取最近 `limit` 筆（預設 10，最多 20）。兩個時間參數都可省略，省略的邊界在回傳中為 `null`。每筆事件取幀列範圍內最多 200 幀的波形，算三軸合成頻譜後重採樣成 `bins`（預設 8）個等寬頻帶並正規化成占比，再兩兩算餘弦相似度。相似度大於等於 `minSimilarity`（預設 0.9）的配對列在 `pairs`，並用連通分量分成 `groups`，其餘列在 `ungrouped`。每筆事件另附 `centroidHz`、`peakFrequencyHz`、`totalEnergy` 與 `sampleRateHz`。只有一筆可用波形時仍回傳該筆頻譜摘要，`pairs` 留空並回報 `too_few_events`。事件表缺失或篩選後沒有事件時，分別回報 `no_events_table` 或 `no_events`。相似度衡量頻譜形狀，判定振動來源仍需要其他證據。
 
 **運維可用性**
 
-`get_latency_profile` 把區間等分成 `buckets`（預設 48）段，逐段統計「接收時間 − 裝置時間」的 `mean`／`p50`／`p95`／`min`／`max`：這段差值同時包含裝置時鐘偏差與網路／佇列延遲。`driftPerDayMs` 是對各段中位數做最小平方直線後換算成每天的漂移量，藉此分辨「固定的傳輸延遲」與「時鐘正在走掉」；`medianOffsetMs` 是整段中位數，`clockAheadFrames` 是裝置時間超前接收時間的幀數（時鐘快於主機時會出現負延遲）。這個值會被裝置的時鐘校正與伺服器的處理排隊影響，判讀漂移時要看整段趨勢而不是單一段。
+`get_latency_profile` 採用與 `get_data_presence_map` 相同的分段方式，`buckets` 預設 48，只列出有裝置時間的段。每段回報 `from`、`to` 與「接收時間 − 裝置時間」的 `mean`／`p50`／`p95`／`min`／`max`。這段差值同時包含裝置時鐘偏差與網路或佇列延遲。`driftPerDayMs` 以各段均值做線性擬合後換算成每天的漂移量。`medianOffsetMs` 是各段 P50 的中間值，段數為偶數時取中間較大的一筆。`clockAheadFrames` 是裝置時間超前接收時間的幀數。
 
 `get_alert_load_forecast` 用歷史資料回答「這個門檻加這個冷卻，一天會叫幾次」。它取出 `pga >= threshold` 的有效幀，依 `recv_at` 順序模擬 `cooldownMs` 冷卻：距離上一次警報不到冷卻時間的觸發算 `suppressed`，其餘算 `alerts`。回傳 `triggeredSharePct`（觸發幀占全部有效幀）、`alertsPerDay`、警報間隔的平均與中位數，以及依 `utcOffsetMinutes`（預設 480）分日的 `days` 明細。與 `get_adaptive_threshold` 的分工：那支建議門檻，這支評估門檻加上冷卻後的實際負載。超過 20,000 個觸發幀時只計前 20,000 個並回報 `truncated_scan`；區間不到一天時 `alertsPerDay` 只是外推，會回報 `short_span`。
 

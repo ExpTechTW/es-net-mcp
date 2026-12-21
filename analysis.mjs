@@ -136,7 +136,9 @@ export const ANALYSIS_TOOLS = [
     buckets: integer(2, 2000, 60, 'Number of equal buckets the range is split into.'),
   }),
   tool('get_event_similarity', 'Compare stored event candidates with each other by spectral shape: per-event band shares, pairwise cosine similarity and groups of events that look alike.', {
-    ...range, ...cadence,
+    from: time('Inclusive event start time. Omit for no lower bound.'),
+    to: time('Exclusive event start time. Omit for no upper bound.'),
+    ...cadence,
     limit: integer(2, 20, 10, 'How many of the most recent stored events to compare.'),
     bins: integer(4, 32, 8, 'Number of equal frequency bands used for the comparison.'),
     minSimilarity: { type: 'number', exclusiveMinimum: 0, default: 0.9, description: 'Cosine similarity at or above which two events count as alike.' },
@@ -236,6 +238,10 @@ export function analysisOptions(name, args, now = Date.now()) {
     o.from = timestamp(o.date) - shift;
     if (o.from > now) throw new Error('Future report date');
     o.to = Math.min(o.from + DAY, now + 1);
+  } else if (name === 'get_event_similarity') {
+    if (o.from !== undefined) o.from = timestamp(o.from);
+    if (o.to !== undefined) o.to = timestamp(o.to);
+    if (o.from != null && o.to != null && o.from >= o.to) throw new Error('from must precede to');
   } else {
     o.to = o.to === undefined ? now + 1 : timestamp(o.to);
     o.from = o.from === undefined ? o.to - DAY : timestamp(o.from);
@@ -1007,10 +1013,9 @@ function quantileOf(db, o, expression, q) {
   const row = db.prepare(`WITH ranked AS (
       SELECT ${expression} AS v, ROW_NUMBER() OVER (ORDER BY ${expression}) AS pos, COUNT(*) OVER () AS total
       FROM frames WHERE ${windowSql} AND ${valid} AND pga <= ? AND (${expression}) IS NOT NULL
-    ) SELECT COUNT(*) AS frames,
-      MAX(CASE WHEN pos = CAST(total * ? + 0.999999 AS INTEGER) THEN v END) AS value FROM ranked`)
+    ) SELECT MAX(CASE WHEN pos = CAST(total * ? + 0.999999 AS INTEGER) THEN v END) AS value FROM ranked`)
     .get(o.from, o.to, o.maxPga ?? Number.MAX_VALUE, q);
-  return { frames: Number(row.frames || 0), value: row.value ?? null };
+  return row.value ?? null;
 }
 
 function periodSummary(db, o, includeCoverage) {
@@ -1033,7 +1038,8 @@ const ratioOf = (x, y) => x != null && y ? +(x / y).toFixed(4) : null;
 function periodComparison(db, o) {
   const first = periodSummary(db, o, o.includeCoverage);
   const second = periodSummary(db, { ...o, from: o.compareFrom, to: o.compareTo }, o.includeCoverage);
-  const p95ChangePct = first.pga.p95 ? +((100 * (second.pga.p95 - first.pga.p95)) / first.pga.p95).toFixed(2) : null;
+  const p95ChangePct = first.pga.p95 > 0 && second.pga.p95 != null
+    ? +((100 * (second.pga.p95 - first.pga.p95)) / first.pga.p95).toFixed(2) : null;
   const delta = {
     frames: second.frames - first.frames,
     triggeredFrames: second.triggeredFrames - first.triggeredFrames,
@@ -1056,7 +1062,8 @@ function periodComparison(db, o) {
 
 function framesAbove(db, o, value, total) {
   const r = db.prepare(`SELECT COUNT(*) AS frames, MAX(pga) AS maxPga FROM frames
-    WHERE ${windowSql} AND ${valid} AND pga >= ?`).get(o.from, o.to, value);
+    WHERE ${windowSql} AND ${valid} AND pga >= ? AND pga <= ?`)
+    .get(o.from, o.to, value, o.maxPga ?? Number.MAX_VALUE);
   const frames = Number(r.frames || 0);
   return { threshold: value, frames, pct: total ? +(100 * frames / total).toFixed(3) : null, maxPga: r.maxPga ?? null };
 }
@@ -1068,7 +1075,7 @@ function adaptiveThreshold(db, o) {
   const pgaLevel = quantileOf(db, o, 'pga', o.quantile);
   const vectorLevel = quantileOf(db, o, 'rms_x*rms_x + rms_y*rms_y + rms_z*rms_z', o.quantile);
   const spread = pga.p50 != null && pga.p95 != null ? pga.p95 - pga.p50 : null;
-  const quantileRule = pgaLevel.value == null ? null : +(pgaLevel.value * o.margin).toPrecision(6);
+  const quantileRule = pgaLevel == null ? null : +(pgaLevel * o.margin).toPrecision(6);
   // Scale the margin by the measured spread, which survives a heavy tail better than the peak.
   const spreadRule = pga.p50 == null || spread == null ? null : +(pga.p50 + o.margin * spread).toPrecision(6);
   const minimum = o.minThreshold ?? null;
@@ -1076,9 +1083,8 @@ function adaptiveThreshold(db, o) {
   const recommended = raw == null ? null : minimum == null ? raw : Math.max(raw, minimum);
   const recommendedSource = raw == null ? null
     : minimum != null && minimum > raw ? 'minimum' : quantileRule != null ? 'quantile' : 'spread';
-  const total = o.maxPga != null ? pgaLevel.frames : s.frames;
-  const triggerEstimate = recommended == null ? null : framesAbove(db, o, recommended, total);
-  const currentThreshold = o.currentThreshold == null ? null : framesAbove(db, o, o.currentThreshold, total);
+  const triggerEstimate = recommended == null ? null : framesAbove(db, o, recommended, s.frames);
+  const currentThreshold = o.currentThreshold == null ? null : framesAbove(db, o, o.currentThreshold, s.frames);
   const warnings = [];
   if (!s.frames) warnings.push('no_frames');
   else if (s.frames < 100) warnings.push('few_frames');
@@ -1093,8 +1099,8 @@ function adaptiveThreshold(db, o) {
   return {
     frames: s.frames, samples: s.samples, quantile: o.quantile, margin: o.margin, maxPga: o.maxPga ?? null,
     noiseLevel: pga.p50, noiseSpread: spread, pga, vectorRms,
-    quantileLevel: { quantile: o.quantile, pga: pgaLevel.value,
-      vectorRms: vectorLevel.value == null ? null : Math.sqrt(vectorLevel.value) },
+    quantileLevel: { quantile: o.quantile, pga: pgaLevel,
+      vectorRms: vectorLevel == null ? null : Math.sqrt(vectorLevel) },
     rules: { quantileRule, spreadRule, minimum },
     recommended, recommendedSource, triggerEstimate, currentThreshold,
     suggestion: recommended == null ? null : {
@@ -1407,70 +1413,99 @@ function noiseSpectrumPdf(db, o) {
   };
 }
 
+function receiveBuckets(o) {
+  const span = o.to - o.from;
+  const count = Math.min(o.buckets, span);
+  // Assign frames using the exact range width. Round the displayed boundaries
+  // up to the first integer millisecond assigned to each bucket.
+  return {
+    count, bucketMs: span / count,
+    sql: 'CAST((recv_at - ?) * ? / ? AS INTEGER)',
+    params: [o.from, count, span, o.from, o.to],
+    at: index => o.from + Math.ceil(index * span / count),
+  };
+}
+
 function dataPresenceMap(db, o) {
-  const bucketMs = Math.max(1, Math.round((o.to - o.from) / o.buckets));
+  const { count, bucketMs, sql, params, at } = receiveBuckets(o);
   const expected = Math.max(1, bucketMs / o.frameMs);
-  const rows = db.prepare(`SELECT CAST((recv_at - ?) / ? AS INTEGER) AS bucket,
+  const rows = db.prepare(`SELECT ${sql} AS bucket,
       COUNT(*) AS frames,
       SUM(CASE WHEN ${valid} THEN 1 ELSE 0 END) AS valid,
       SUM(CASE WHEN wav IS NOT NULL AND n > 0 THEN 1 ELSE 0 END) AS waveform,
       COALESCE(SUM(n), 0) AS samples
     FROM frames WHERE ${windowSql} GROUP BY bucket ORDER BY bucket`)
-    .all(o.from, bucketMs, o.from, o.to);
+    .all(...params);
   const byBucket = new Map(rows.map(r => [r.bucket, r]));
   const buckets = [];
   let empty = 0;
-  let longestEmpty = 0, longestEmptyFrom = null, run = 0, runStart = null;
-  for (let i = 0; i < o.buckets; i++) {
-    const from = o.from + i * bucketMs;
+  let longestEmpty = 0, longestEmptyMs = 0, longestEmptyFrom = null;
+  let run = 0, runStart = null;
+  for (let i = 0; i < count; i++) {
+    const from = at(i), to = at(i + 1);
     const r = byBucket.get(i);
     const frames = r ? r.frames : 0;
     const entry = {
-      from: iso(from),
+      from: iso(from), to: iso(to),
       frames,
       valid: r ? r.valid : 0,
       waveform: r ? r.waveform : 0,
       samples: r ? r.samples : 0,
-      framesPct: +(Math.min(1, frames / expected) * 100).toFixed(1),
+      framesPct: +(Math.min(1, frames / Math.max(1, (to - from) / o.frameMs)) * 100).toFixed(1),
       waveformPct: frames ? +((r.waveform / frames) * 100).toFixed(1) : 0,
       empty: frames === 0,
     };
     if (entry.empty) {
-      if (run === 0) runStart = entry.from;
+      if (run === 0) runStart = from;
       empty++;
       run++;
-      if (run > longestEmpty) { longestEmpty = run; longestEmptyFrom = runStart; }
+      if (to - runStart > longestEmptyMs) {
+        longestEmpty = run;
+        longestEmptyMs = to - runStart;
+        longestEmptyFrom = iso(runStart);
+      }
     } else {
       run = 0;
       runStart = null;
     }
     buckets.push(entry);
   }
-  const emptyPct = +(100 * empty / o.buckets).toFixed(1);
+  const emptyPct = +(100 * empty / count).toFixed(1);
   const warnings = [];
-  if (empty === o.buckets) warnings.push('no_frames');
+  if (empty === count) warnings.push('no_frames');
   else if (emptyPct > 10) warnings.push('many_empty_buckets');
   return {
-    from: iso(o.from), to: iso(o.to), bucketCount: o.buckets, bucketMs, expectedFrames: +expected.toFixed(2),
+    from: iso(o.from), to: iso(o.to), bucketCount: count, bucketMs, expectedFrames: +expected.toFixed(2),
     frames: rows.reduce((s, r) => s + r.frames, 0),
     summary: {
-      buckets: o.buckets, emptyBuckets: empty, emptyPct,
+      buckets: count, emptyBuckets: empty, emptyPct,
       longestEmptyBuckets: longestEmpty,
-      longestEmptyMs: longestEmpty * bucketMs,
+      longestEmptyMs,
       longestEmptyFrom,
     },
-    level: empty === o.buckets ? 'unknown' : emptyPct > 10 ? 'warning' : 'ok',
+    level: empty === count ? 'unknown' : emptyPct > 10 ? 'warning' : 'ok',
     warnings, buckets,
   };
 }
 
 // Event rows: the worker sees the same SQLite file as the store, so the table is
 // read directly instead of routing the request back through the main thread.
-function storedEvents(db, limit) {
+function storedEvents(db, o) {
+  const conditions = [];
+  const params = [];
+  if (o.from != null) {
+    conditions.push('start_at >= ?');
+    params.push(o.from);
+  }
+  if (o.to != null) {
+    conditions.push('start_at < ?');
+    params.push(o.to);
+  }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   try {
     const rows = db.prepare(`SELECT id, start_at AS startAt, end_at AS endAt, first_row_id AS firstRowId,
         last_row_id AS lastRowId, triggered_frames AS triggeredFrames, max_pga AS maxPga, peak_at AS peakAt
-      FROM events ORDER BY start_at DESC, id DESC LIMIT ?`).all(limit);
+      FROM events ${where} ORDER BY start_at DESC, id DESC LIMIT ?`).all(...params, o.limit);
     // Row values may be null or stored as text depending on how the event was
     // written, so normalise before any of them reach a date constructor.
     const num = v => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
@@ -1541,8 +1576,9 @@ function cosine(a, b) {
 }
 
 function eventSimilarity(db, o) {
-  const rows = storedEvents(db, o.limit);
+  const rows = storedEvents(db, o);
   const empty = { limit: o.limit, bins: o.bins, minSimilarity: o.minSimilarity,
+    eventCount: rows?.length ?? 0, analysed: 0, bandHighHz: null,
     events: [], pairs: [], groups: [], ungrouped: [], level: 'unknown' };
   if (!rows) return { ...empty, warnings: ['no_events_table'] };
   const spectra = [];
@@ -1550,11 +1586,8 @@ function eventSimilarity(db, o) {
     const s = eventSpectrum(db, r, o.frameMs);
     if (s) spectra.push({ event: r, spectrum: s });
   }
-  if (spectra.length < 2) {
-    return { ...empty, eventCount: rows.length, analysed: spectra.length,
-      warnings: [rows.length ? 'too_few_events' : 'no_events'] };
-  }
-  // Both events must be compared on the same frequency axis, so use the lowest
+  if (!spectra.length) return { ...empty, warnings: [rows.length ? 'too_few_events' : 'no_events'] };
+  // Events must be compared on the same frequency axis, so use the lowest
   // Nyquist among them and the same band count for every event.
   const hiHz = Math.min(25, Math.min(...spectra.map(s => s.spectrum.fs / 2)));
   const events = spectra.map(({ event, spectrum }) => {
@@ -1574,6 +1607,12 @@ function eventSimilarity(db, o) {
       bands,
     };
   });
+  const bandHighHz = +hiHz.toFixed(3);
+  if (events.length === 1) {
+    const warnings = ['too_few_events'];
+    if (rows.length > 1) warnings.push('events_without_waveform');
+    return { ...empty, analysed: 1, bandHighHz, events, ungrouped: [events[0].eventId], warnings };
+  }
   const pairs = [];
   for (let i = 0; i < events.length; i++) {
     for (let j = i + 1; j < events.length; j++) {
@@ -1612,27 +1651,26 @@ function eventSimilarity(db, o) {
   if (rows.length > spectra.length) warnings.push('events_without_waveform');
   if (!pairs.length) warnings.push('no_similar_pairs');
   return {
-    ...empty, eventCount: rows.length, analysed: events.length, bandHighHz: +hiHz.toFixed(3),
+    ...empty, analysed: events.length, bandHighHz,
     events, pairs, groups,
     ungrouped: events.map(e => e.eventId).filter(id => !grouped.has(id)),
-    level: events.length >= 2 ? 'ok' : 'unknown', warnings,
+    level: 'ok', warnings,
   };
 }
 
 function latencyProfile(db, o) {
-  const bucketMs = Math.max(1, Math.round((o.to - o.from) / o.buckets));
-  const bucket = `CAST((recv_at - ?) / ? AS INTEGER)`;
+  const { count, bucketMs, sql, params, at } = receiveBuckets(o);
   const rows = db.prepare(`WITH raw AS (
-      SELECT ${bucket} AS b, recv_at - ts AS ms FROM frames WHERE ${windowSql} AND ts IS NOT NULL
+      SELECT ${sql} AS b, recv_at - ts AS ms FROM frames WHERE ${windowSql} AND ts IS NOT NULL
     ), ranked AS (
       SELECT b, ms, ROW_NUMBER() OVER (PARTITION BY b ORDER BY ms) AS pos, COUNT(*) OVER (PARTITION BY b) AS total FROM raw
     ) SELECT b, COUNT(*) AS frames, AVG(ms) AS meanMs, MIN(ms) AS minMs, MAX(ms) AS maxMs,
       MAX(CASE WHEN pos = CAST(total * 0.5 + 0.999999 AS INTEGER) THEN ms END) AS p50Ms,
       MAX(CASE WHEN pos = CAST(total * 0.95 + 0.999999 AS INTEGER) THEN ms END) AS p95Ms
-    FROM ranked GROUP BY b ORDER BY b`).all(o.from, bucketMs, o.from, o.to);
+    FROM ranked GROUP BY b ORDER BY b`).all(...params);
   const round = v => v == null || !Number.isFinite(v) ? null : +v.toPrecision(6);
   const buckets = rows.map(r => ({
-    from: iso(o.from + r.b * bucketMs),
+    from: iso(at(r.b)), to: iso(at(r.b + 1)),
     frames: r.frames,
     meanMs: round(r.meanMs), p50Ms: round(r.p50Ms), p95Ms: round(r.p95Ms),
     minMs: round(r.minMs), maxMs: round(r.maxMs),
@@ -1660,7 +1698,7 @@ function latencyProfile(db, o) {
   const p50s = buckets.map(b => b.p50Ms).filter(v => v != null).sort((a, b) => a - b);
   const median = p50s.length ? p50s[Math.floor(p50s.length / 2)] : null;
   return {
-    from: iso(o.from), to: iso(o.to), bucketCount: o.buckets, bucketMs,
+    from: iso(o.from), to: iso(o.to), bucketCount: count, bucketMs,
     frames: rows.reduce((s, r) => s + r.frames, 0),
     medianOffsetMs: median, driftPerDayMs: driftPerDay, clockAheadFrames: clockAhead,
     buckets, level: rows.length ? 'ok' : 'unknown', warnings,

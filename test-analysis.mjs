@@ -648,6 +648,14 @@ async function testPeriodsAndThresholds() {
     assert.equal(capped.periodA.frames, 20, 'maxPga caps the counts as well as the percentiles');
     assert.equal(capped.periodB.frames, 0);
     assert.ok(capped.warnings.includes('large_frames_excluded'));
+    assert.equal(capped.delta.p95ChangePct, null, 'an empty period has no measurable change');
+    assert.equal(capped.level, 'unknown');
+    store.insertFrame(frame(100, 0, { frameId: 200 }));
+    const zero = await store.runAnalysis('compare_periods', {
+      from: start, to: start + 10000, compareFrom: start + 50000, compareTo: start + 60000,
+    });
+    assert.equal(zero.delta.p95ChangePct, -100, 'a measured zero still represents a decrease');
+    assert.equal(zero.level, 'quieter');
 
     // The estimate follows the measured background, not the biggest frame seen.
     const estimate = await store.runAnalysis('get_adaptive_threshold', {
@@ -671,6 +679,12 @@ async function testPeriodsAndThresholds() {
     });
     assert.equal(counted.currentThreshold.frames, 20);
     assert.equal(counted.currentThreshold.pct, 100);
+    const cappedEstimate = await store.runAnalysis('get_adaptive_threshold', {
+      from: start, to: start + 40000, maxPga: 2, currentThreshold: 0.5,
+    });
+    assert.equal(cappedEstimate.frames, 20);
+    assert.deepEqual(cappedEstimate.currentThreshold, { threshold: 0.5, frames: 20, pct: 100, maxPga: 1 });
+    assert.deepEqual(cappedEstimate.triggerEstimate, { threshold: 2, frames: 0, pct: 0, maxPga: null });
     const silent = await store.runAnalysis('get_adaptive_threshold', { from: start + 600000, to: start + 660000 });
     assert.equal(silent.recommended, null);
     assert.equal(silent.level, 'unknown');
@@ -867,9 +881,23 @@ async function testNoisePdfPresenceAndSimilarity() {
     assert.equal(presence.summary.longestEmptyFrom, new Date(start + 15000).toISOString());
     assert.equal(presence.level, 'warning');
     assert.deepEqual(presence.warnings, ['many_empty_buckets']);
-    const noFrames = await store.runAnalysis('get_data_presence_map', { from: start + 600000, to: start + 660000, buckets: 4 });
+    const uneven = { from: start, to: start + 10001, buckets: 4 };
+    const unevenPresence = await store.runAnalysis('get_data_presence_map', uneven);
+    const unevenLatency = await store.runAnalysis('get_latency_profile', uneven);
+    for (const profile of [unevenPresence, unevenLatency]) {
+      assert.equal(profile.frames, 21);
+      assert.deepEqual(profile.buckets.map(b => b.frames), [6, 5, 5, 5]);
+      assert.deepEqual(profile.buckets.map(b => Date.parse(b.from) - start), [0, 2501, 5001, 7501]);
+      assert.equal(Date.parse(profile.buckets.at(-1).to), uneven.to);
+    }
+    const oneMs = await store.runAnalysis('get_data_presence_map', { from: start, to: start + 1, buckets: 4 });
+    assert.equal(oneMs.bucketCount, 1);
+    assert.equal(oneMs.buckets[0].frames, 1);
+    assert.equal(oneMs.summary.emptyBuckets, 0);
+    const noFrames = await store.runAnalysis('get_data_presence_map', { from: start + 600000, to: start + 660001, buckets: 4 });
     assert.equal(noFrames.level, 'unknown');
     assert.deepEqual(noFrames.warnings, ['no_frames']);
+    assert.equal(noFrames.summary.longestEmptyMs, 60001);
     // Two frames 30 hours apart in a 40-hour range leave the two middle buckets
     // empty. The drift must follow the bucket numbers (3 buckets apart), not the
     // array positions (1 apart), or the clock looks three times as fast.
@@ -912,6 +940,8 @@ async function testNoisePdfPresenceAndSimilarity() {
     })));
     const sim = await store.runAnalysis('get_event_similarity', {});
     assert.equal(sim.eventCount, 3);
+    assert.equal(sim.from, null);
+    assert.equal(sim.to, null);
     assert.equal(sim.analysed, 3);
     assert.equal(sim.bandHighHz, 25);
     assert.equal(sim.pairs.length, 1, 'only the two 5 Hz events are alike');
@@ -925,6 +955,18 @@ async function testNoisePdfPresenceAndSimilarity() {
     assert.deepEqual(sim.warnings, []);
     const strict = await store.runAnalysis('get_event_similarity', { minSimilarity: 0.999 });
     assert.equal(strict.pairs.length, 1, 'identical shapes stay above a 0.999 threshold');
+    const bounded = await store.runAnalysis('get_event_similarity', { from: start, to: start + 10000, limit: 2 });
+    assert.equal(bounded.eventCount, 2, 'filter event starts before applying the limit');
+    assert.deepEqual(bounded.pairs, sim.pairs, 'an event starting at the exclusive upper bound is left out');
+    const later = await store.runAnalysis('get_event_similarity', { from: start + 10000 });
+    assert.equal(later.eventCount, 1);
+    assert.equal(later.analysed, 1);
+    assert.deepEqual(later.events, [alone]);
+    assert.deepEqual(later.ungrouped, [alone.eventId]);
+    assert.equal(later.level, 'unknown');
+    assert.deepEqual(later.warnings, ['too_few_events']);
+    const earlier = await store.runAnalysis('get_event_similarity', { to: start + 5000 });
+    assert.deepEqual(earlier.events.map(e => e.startAt), [new Date(start).toISOString()]);
   } finally { store.close(); }
 
   // No stored events at all: an empty answer, not an error.
