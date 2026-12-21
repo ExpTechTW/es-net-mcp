@@ -187,6 +187,22 @@ export const ANALYSIS_TOOLS = [
     ...range, ...cadence, threshold: trigger.threshold,
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset for the day boundaries, default Taiwan UTC+8.'),
   }),
+  tool('get_memory_profile', 'Heap usage history: per-bucket free/allocated heap, lowest heap seen, free-block balance, low-heap windows and how fast free heap is drifting.', {
+    ...range,
+    buckets: integer(2, 500, 48, 'Number of equal buckets the range is split into.'),
+    lowHeapBytes: integer(1, 100000000, 16384, 'Heap free at or below this many bytes counts as low.'),
+    limit: integer(1, 200, 20, 'Maximum low-heap windows to list, longest first.'),
+  }),
+  tool('get_cpu_profile', 'CPU usage and task counts from the status history: per-bucket mean/max of both cores, busy rows and the load imbalance between cores.', {
+    ...range,
+    buckets: integer(2, 500, 48, 'Number of equal buckets the range is split into.'),
+    busyPct: integer(1, 100, 90, 'CPU at or above this percent counts as busy.'),
+  }),
+  tool('get_tilt_profile', 'Sensor attitude from the status gravity vector: per-bucket tilt angle, leveled share, and how much the tilt changed across the range.', {
+    ...range,
+    buckets: integer(2, 500, 48, 'Number of equal buckets the range is split into.'),
+    tiltLimitDeg: { type: 'number', exclusiveMinimum: 0, default: 5, description: 'Tilt change or spread above this many degrees counts as a tilt shift.' },
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -1413,14 +1429,14 @@ function noiseSpectrumPdf(db, o) {
   };
 }
 
-function receiveBuckets(o) {
+function receiveBuckets(o, column = 'recv_at') {
   const span = o.to - o.from;
   const count = Math.min(o.buckets, span);
   // Assign frames using the exact range width. Round the displayed boundaries
   // up to the first integer millisecond assigned to each bucket.
   return {
     count, bucketMs: span / count,
-    sql: 'CAST((recv_at - ?) * ? / ? AS INTEGER)',
+    sql: `CAST((${column} - ?) * ? / ? AS INTEGER)`,
     params: [o.from, count, span, o.from, o.to],
     at: index => o.from + Math.ceil(index * span / count),
   };
@@ -2158,6 +2174,141 @@ function dailyDigest(db, o) {
   };
 }
 
+const statusBuckets = o => receiveBuckets(o, 'ts');
+
+const roundStatus = v => v == null || !Number.isFinite(v) ? null : +Number(v).toPrecision(6);
+
+function memoryProfile(db, o) {
+  const { count, bucketMs, sql, params, at } = statusBuckets(o);
+  const rows = db.prepare(`WITH raw AS (
+      SELECT ${sql} AS b, heap_free, heap_min, heap_total, heap_alloc, heap_blocks_alloc, heap_blocks_free
+      FROM status_log WHERE ts >= ? AND ts < ? AND heap_free IS NOT NULL
+    ) SELECT b, COUNT(*) AS rows, AVG(heap_free) AS freeMean, MIN(heap_free) AS freeMin, MAX(heap_free) AS freeMax,
+      MIN(heap_min) AS heapMin, AVG(heap_total) AS totalMean, MAX(heap_total) AS totalMax,
+      AVG(heap_alloc) AS allocMean, AVG(heap_blocks_alloc) AS blocksAlloc, AVG(heap_blocks_free) AS blocksFree
+    FROM raw GROUP BY b ORDER BY b`).all(...params);
+  const buckets = rows.map(r => ({
+    from: iso(at(r.b)), to: iso(at(r.b + 1)), rows: r.rows,
+    heapFree: { mean: roundStatus(r.freeMean), min: roundStatus(r.freeMin), max: roundStatus(r.freeMax) },
+    heapTotal: { mean: roundStatus(r.totalMean), max: roundStatus(r.totalMax) },
+    heapMin: roundStatus(r.heapMin),
+    heapAlloc: roundStatus(r.allocMean),
+    blocks: { alloc: roundStatus(r.blocksAlloc), free: roundStatus(r.blocksFree) },
+  }));
+  const total = rows.reduce((s, r) => s + r.rows, 0);
+  // Least-squares line through bucket free-heap means. Bucket numbers keep the
+  // time spacing of empty buckets.
+  let driftPerHourBytes = null;
+  let declinePct = null;
+  if (rows.length >= 2) {
+    const n = rows.length;
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (const r of rows) { sx += r.b; sy += r.freeMean; sxx += r.b * r.b; sxy += r.b * r.freeMean; }
+    const denom = n * sxx - sx * sx;
+    const slope = denom ? (n * sxy - sx * sy) / denom : 0;
+    driftPerHourBytes = roundStatus(slope * 3600000 / bucketMs);
+    const first = rows[0].freeMean, last = rows[rows.length - 1].freeMean;
+    declinePct = first ? +(((last - first) / first) * 100).toFixed(1) : null;
+  }
+  const readings = db.prepare(`SELECT ts, heap_free AS value FROM status_log
+    WHERE ts >= ? AND ts < ? AND heap_free IS NOT NULL ORDER BY ts`).all(o.from, o.to);
+  const lowHeapWindows = thresholdWindows(readings, o.lowHeapBytes, o.to, o.limit);
+  const freeMeans = rows.map(r => r.freeMean);
+  const warnings = [];
+  if (!total) warnings.push('no_status');
+  if (lowHeapWindows.count) warnings.push('low_heap');
+  if (declinePct != null && declinePct <= -20) warnings.push('heap_declining');
+  return {
+    from: iso(o.from), to: iso(o.to), bucketCount: count, bucketMs,
+    statusRows: total, lowHeapBytes: o.lowHeapBytes,
+    heapFreeRange: freeMeans.length ? { min: roundStatus(Math.min(...freeMeans)), max: roundStatus(Math.max(...freeMeans)) } : null,
+    driftPerHourBytes, declinePct, buckets, lowHeapWindows,
+    level: !total ? 'unknown' : warnings.length ? 'warning' : 'ok', warnings,
+  };
+}
+
+function cpuProfile(db, o) {
+  const { count, bucketMs, sql, params, at } = statusBuckets(o);
+  const rows = db.prepare(`WITH raw AS (
+      SELECT ${sql} AS b, cpu0, cpu1, tasks FROM status_log
+      WHERE ts >= ? AND ts < ? AND (cpu0 IS NOT NULL OR cpu1 IS NOT NULL)
+    ) SELECT b, COUNT(*) AS rows, COUNT(cpu0) AS n0, COUNT(cpu1) AS n1,
+      AVG(cpu0) AS c0Mean, MAX(cpu0) AS c0Max,
+      AVG(cpu1) AS c1Mean, MAX(cpu1) AS c1Max, AVG(tasks) AS tasksMean, MAX(tasks) AS tasksMax,
+      SUM(CASE WHEN cpu0 >= ? OR cpu1 >= ? THEN 1 ELSE 0 END) AS busy
+    FROM raw GROUP BY b ORDER BY b`).all(...params, o.busyPct, o.busyPct);
+  const buckets = rows.map(r => ({
+    from: iso(at(r.b)), to: iso(at(r.b + 1)), rows: r.rows,
+    cpu0: { mean: roundStatus(r.c0Mean), max: roundStatus(r.c0Max) },
+    cpu1: { mean: roundStatus(r.c1Mean), max: roundStatus(r.c1Max) },
+    tasks: { mean: roundStatus(r.tasksMean), max: roundStatus(r.tasksMax) },
+    busyRows: Number(r.busy || 0),
+  }));
+  const total = rows.reduce((s, r) => s + r.rows, 0);
+  const busyRows = rows.reduce((s, r) => s + Number(r.busy || 0), 0);
+  const weightedMean = (field, weight) => {
+    let sum = 0, n = 0;
+    for (const r of rows) if (r[weight]) { sum += r[field] * r[weight]; n += r[weight]; }
+    return n ? sum / n : null;
+  };
+  const mean0 = weightedMean('c0Mean', 'n0');
+  const mean1 = weightedMean('c1Mean', 'n1');
+  const imbalancePct = mean0 != null && mean1 != null ? roundStatus(Math.abs(mean0 - mean1)) : null;
+  let busiest = null;
+  for (const r of rows) {
+    const peak = Math.max(r.c0Max ?? -Infinity, r.c1Max ?? -Infinity);
+    if (!Number.isFinite(peak)) continue;
+    if (!busiest || peak > busiest.peakPct) busiest = { from: iso(at(r.b)), peakPct: roundStatus(peak) };
+  }
+  const warnings = [];
+  if (!total) warnings.push('no_status');
+  if (busyRows > 0) warnings.push('cpu_busy');
+  if (imbalancePct != null && imbalancePct > 25) warnings.push('cpu_imbalance');
+  return {
+    from: iso(o.from), to: iso(o.to), bucketCount: count, bucketMs,
+    statusRows: total, busyPct: o.busyPct, busyRows,
+    meanCpu: { cpu0: roundStatus(mean0), cpu1: roundStatus(mean1) }, imbalancePct, busiest,
+    buckets, level: !total ? 'unknown' : warnings.length ? 'warning' : 'ok', warnings,
+  };
+}
+
+function tiltProfile(db, o) {
+  const { count, bucketMs, sql, params, at } = statusBuckets(o);
+  const rows = db.prepare(`WITH raw AS (
+      SELECT ${sql} AS b, gx, gy, gz, leveled FROM status_log
+      WHERE ts >= ? AND ts < ? AND gx IS NOT NULL AND gy IS NOT NULL AND gz IS NOT NULL
+        AND (gx <> 0 OR gy <> 0 OR gz <> 0)
+    ) SELECT b, COUNT(*) AS rows, AVG(gx) AS gx, AVG(gy) AS gy, AVG(gz) AS gz,
+      COUNT(leveled) AS known, SUM(CASE WHEN leveled = 1 THEN 1 ELSE 0 END) AS leveledRows
+    FROM raw GROUP BY b ORDER BY b`).all(...params);
+  const tiltOf = (x, y, z) => {
+    const mag = Math.sqrt(x * x + y * y + z * z);
+    return mag ? Math.acos(Math.min(1, Math.max(-1, z / mag))) * 180 / Math.PI : null;
+  };
+  const buckets = rows.map(r => ({
+    from: iso(at(r.b)), to: iso(at(r.b + 1)), rows: r.rows,
+    gravity: { x: roundStatus(r.gx), y: roundStatus(r.gy), z: roundStatus(r.gz) },
+    tiltDeg: roundStatus(tiltOf(r.gx, r.gy, r.gz)),
+    leveledPct: r.known ? +(100 * r.leveledRows / r.known).toFixed(1) : null,
+  }));
+  const total = rows.reduce((s, r) => s + r.rows, 0);
+  const tilts = buckets.map(b => b.tiltDeg).filter(v => v != null);
+  const tiltRangeDeg = tilts.length ? roundStatus(Math.max(...tilts) - Math.min(...tilts)) : null;
+  const tiltChangeDeg = tilts.length >= 2 ? roundStatus(tilts[tilts.length - 1] - tilts[0]) : null;
+  const known = rows.reduce((s, r) => s + r.known, 0);
+  const leveledSum = rows.reduce((s, r) => s + r.leveledRows, 0);
+  const leveledPct = known ? +(100 * leveledSum / known).toFixed(1) : null;
+  const warnings = [];
+  if (!total) warnings.push('no_status');
+  if (tiltRangeDeg != null && tiltRangeDeg > o.tiltLimitDeg) warnings.push('tilt_shift');
+  if (leveledPct != null && leveledPct < 50) warnings.push('not_leveled');
+  return {
+    from: iso(o.from), to: iso(o.to), bucketCount: count, bucketMs, statusRows: total,
+    tiltLimitDeg: o.tiltLimitDeg, tiltRangeDeg, tiltChangeDeg, leveledPct, buckets,
+    level: !total ? 'unknown' : warnings.length ? 'warning' : 'ok', warnings,
+  };
+}
+
 const EARTH_RADIUS_KM = 6371;
 const P_VELOCITY_KMS = 6.5;
 const S_VELOCITY_KMS = 3.5;
@@ -2309,6 +2460,9 @@ export function analyze(db, name, o) {
     case 'get_power_profile': return { ...bounds, ...powerProfile(db, o) };
     case 'get_network_profile': return { ...bounds, ...networkProfile(db, o) };
     case 'get_daily_digest': return { ...bounds, ...dailyDigest(db, o) };
+    case 'get_memory_profile': return { ...bounds, ...memoryProfile(db, o) };
+    case 'get_cpu_profile': return { ...bounds, ...cpuProfile(db, o) };
+    case 'get_tilt_profile': return { ...bounds, ...tiltProfile(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

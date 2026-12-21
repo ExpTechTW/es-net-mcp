@@ -289,11 +289,14 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_power_profile` | 逐段統計電壓與電流的平均／最小／最大，列出電壓小於或等於 `lowVoltage` 的區段及各段均值的極差 |
 | `get_network_profile` | 逐段統計 Wi-Fi RSSI、列出弱訊號區段，並統計接收端的斷線、停滯與停止事件 |
 | `get_daily_digest` | 每個當地日期一列的每日摘要：幀數、有效幀與覆蓋率、最大 PGA、觸發數、已存事件、重啟與缺口 |
+| `get_memory_profile` | 查看可用堆積記憶體、變化速率與低記憶體區段 |
+| `get_cpu_profile` | 查看各核心負載、忙碌次數與任務數 |
+| `get_tilt_profile` | 查看重力向量、傾角變化與裝置回報的調平比例 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-以上 36 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+38 個歷史分析工具中，多數可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
 
@@ -340,6 +343,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 電池或電源供應這幾天穩不穩 | `get_power_profile` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":48,"lowVoltage":4.5}` |
 | WiFi 訊號什麼時候變差、有沒有斷線 | `get_network_profile` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":48,"weakRssi":-80}` |
 | 這週每天資料掉多少、有沒有重啟 | `get_daily_digest` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00"}` |
+| 過去一天有多久可用記憶體偏低 | `get_memory_profile` | `{"buckets":24,"lowHeapBytes":16384}` |
+| 哪一個核心最忙 | `get_cpu_profile` | `{"busyPct":90}` |
+| 測站的傾角有明顯變化嗎 | `get_tilt_profile` | `{"tiltLimitDeg":5}` |
 | 裝置時鐘是不是一天比一天慢 | `get_latency_profile` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":24}` |
 | 這個門檻加 30 秒冷卻一天會叫幾次 | `get_alert_load_forecast` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","threshold":8,"cooldownMs":30000}` |
 | 這週事件是不是變多了 | `get_event_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","interval":"day"}` |
@@ -492,6 +498,14 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 `get_restart_impact` 掃 `status_log` 的 `uptimeS`，相鄰兩列若後者較小就記為一次裝置重啟；每次重啟再去找該時間點之後的第一個有效幀，得到 `gapMs`。可觀察的終點 `observedTo` 取查詢 `to` 與現在時間（`now + 1`）的較小者。若之後有有效幀且間隔不超過 `graceMs`（預設 60,000 ms），`dataLost` 為 `false`；若間隔超過 `graceMs`，或到 `observedTo` 都還沒等到幀而 `observedTo` 已經超過 `at + graceMs`，`dataLost` 為 `true`；若還沒等到幀但 `observedTo` 仍在 `at + graceMs` 之內，則 `pending` 為 `true`、不算掉資料。`restartsWithDataLoss` 是有掉資料的重啟次數，`restartsPending` 是等待中的次數，`longestGapMs` 是已知缺口中的最大值，`restartList` 依 `limit` 由新到舊列出每次重啟的 `at`／`fromS`／`toS`／`nextFrameAt`／`gapMs`／`pending`／`dataLost`。`level` 為 `warning` 表示有 `restart_lost_data`，`unknown` 用於沒有狀態列或仍有等待中的重啟，否則為 `ok`。這裡的「缺口」是相對裝置回報的運行秒數而言；若裝置只間歇送出狀態列而實際資料一直進來，`gapMs` 會偏小而 `dataLost` 自然為 `false`。沒有狀態列時回 `no_status`，有狀態列但找不到運行秒數下降時回 `no_restarts` 且 `level` 為 `ok`。
 
 **站點健康**
+
+以下三個工具使用每分鐘的狀態紀錄，預設查最近 24 小時，`buckets` 預設 48，可設 2 到 500。只列出有可用讀數的區段。整段沒有可用讀數時回傳 `level: unknown` 和 `no_status`。
+
+`get_memory_profile` 統計可用記憶體、歷史最低值與配置區塊數。`lowHeapWindows` 列出可用量不超過 `lowHeapBytes`（預設 16,384 位元組）的時段，預設列出最長的 20 段。`driftPerHourBytes` 以分段均值做線性擬合。`declinePct` 表示末段相對首段的變化率，下降至少 20% 時回報 `heap_declining`。短期下降也可能來自工作負載變化，判讀時可搭配任務數。
+
+`get_cpu_profile` 分別以每個核心的有效讀數計算平均值。任一核心達 `busyPct`（預設 90%）就計入 `busyRows`，同一列只算一次。兩核心平均負載相差超過 25 個百分點時回報 `cpu_imbalance`。`busiest` 指出峰值所在區段。
+
+`get_tilt_profile` 排除零向量，計算每段平均重力向量與正 Z 軸的夾角。`tiltChangeDeg` 是末段減首段的角度，`tiltRangeDeg` 是最大與最小角度之差。極差超過 `tiltLimitDeg`（預設 5°）時回報 `tilt_shift`。`leveledPct` 只計入有調平旗標的讀數，無旗標時為 `null`，低於 50% 時回報 `not_leveled`。
 
 `get_power_profile` 與 `get_network_profile` 將查詢區間等分成 `buckets`（預設 48）段，只列出有讀數的段。`bucketMs` 是每段的理論寬度，可包含小數。低電壓與弱訊號讀數相距不超過兩分鐘時可併成一段，期間若出現正常讀數就結束該段。異常區段的 `to` 為最後一筆異常讀數後一分鐘或查詢上界，取較早者。`durationMs` 依 `from` 和 `to` 計算，反映每分鐘一次的狀態取樣。
 

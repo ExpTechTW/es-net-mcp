@@ -17,7 +17,8 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_noise_spectrum_pdf', 'get_data_presence_map', 'get_event_similarity',
   'get_latency_profile', 'get_alert_load_forecast', 'get_event_trend',
   'get_recording_segments', 'get_data_recovery', 'get_restart_impact',
-  'get_power_profile', 'get_network_profile', 'get_daily_digest', 'get_daily_report'];
+  'get_power_profile', 'get_network_profile', 'get_daily_digest',
+  'get_memory_profile', 'get_cpu_profile', 'get_tilt_profile', 'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
 const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
@@ -63,7 +64,7 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 67);
+    assert.equal(new Set(tools).size, 70);
     assert.ok(tools.includes('get_gap_diagnostics'));
     assert.ok(tools.includes('get_performance_diagnostics'));
     const diagnostics = (await tool('get_gap_diagnostics')).structuredContent;
@@ -1278,11 +1279,45 @@ async function testPowerNetworkDigest() {
     gap.run(start + 90 * 60000, 'disconnect', 0, JSON.stringify({ reason: 'timeout' }));
     gap.run(start + 91 * 60000, 'stall', 2, JSON.stringify({}));
     gap.run(profileStart + 240000, 'receiver_stopped', 0, '{}');
+    const resources = raw.prepare(`UPDATE status_log SET heap_free=?, cpu0=?, cpu1=?, tasks=12,
+      gx=?, gy=0, gz=?, leveled=? WHERE ts=?`);
+    resources.run(40000, 10, 10, 0, 1, 1, start);
+    resources.run(40000, null, 20, 0, 1, null, start + 60000);
+    resources.run(16000, 90, null, 1, 1, 0, start + 120000);
+    resources.run(12000, 95, 30, 0, 0, 0, start + 180000);
     raw.close();
 
     const store = openStoreSafe({ dbPath: file, retentionDays: 0 });
     try {
       const range = { from: start, to: start + 180 * 60000 };
+      const shortRange = { from: start, to: start + 240000, buckets: 2 };
+      const memory = await store.runAnalysis('get_memory_profile', shortRange);
+      assert.equal(memory.statusRows, 4);
+      assert.equal(memory.declinePct, -65);
+      assert.equal(memory.driftPerHourBytes, -780000);
+      assert.equal(memory.lowHeapWindows.longestMs, 120000);
+      assert.equal(memory.buckets[0].heapAlloc, null);
+      assert.deepEqual(memory.warnings, ['low_heap', 'heap_declining']);
+      const cpu = await store.runAnalysis('get_cpu_profile', shortRange);
+      assert.deepEqual(cpu.meanCpu, { cpu0: 65, cpu1: 20 });
+      assert.equal(cpu.busyRows, 2);
+      assert.equal(cpu.busiest.peakPct, 95);
+      assert.equal(cpu.buckets[0].tasks.mean, 12);
+      assert.deepEqual(cpu.warnings, ['cpu_busy', 'cpu_imbalance']);
+      const tilt = await store.runAnalysis('get_tilt_profile', shortRange);
+      assert.equal(tilt.statusRows, 3);
+      assert.equal(tilt.tiltChangeDeg, 45);
+      assert.equal(tilt.leveledPct, 50);
+      assert.deepEqual(tilt.warnings, ['tilt_shift']);
+      const unknown = await store.runAnalysis('get_tilt_profile', { from: start + 60000, to: start + 120000 });
+      assert.equal(unknown.leveledPct, null);
+      assert.equal(unknown.tiltChangeDeg, null);
+      assert.deepEqual(unknown.warnings, []);
+      for (const name of ['get_memory_profile', 'get_cpu_profile', 'get_tilt_profile']) {
+        const empty = await store.runAnalysis(name, { from: shortRange.to, to: range.to });
+        assert.equal(empty.level, 'unknown');
+        assert.deepEqual(empty.warnings, ['no_status']);
+      }
       const power = await store.runAnalysis('get_power_profile', { ...range, buckets: 6 });
       assert.equal(power.statusRows, 180);
       assert.equal(power.buckets.length, 6);
@@ -1466,6 +1501,13 @@ if (!isMainThread) {
   assert.throws(() => analysisOptions('get_network_profile', { weakRssi: 5 }), /Invalid/);
   assert.equal(analysisOptions('get_daily_digest', {}).utcOffsetMinutes, 480);
   assert.equal(analysisOptions('get_daily_digest', {}).threshold, 8);
+  assert.equal(analysisOptions('get_memory_profile', {}).buckets, 48);
+  assert.equal(analysisOptions('get_memory_profile', {}).lowHeapBytes, 16384);
+  assert.throws(() => analysisOptions('get_memory_profile', { lowHeapBytes: 0 }), /Invalid/);
+  assert.equal(analysisOptions('get_cpu_profile', {}).busyPct, 90);
+  assert.throws(() => analysisOptions('get_cpu_profile', { busyPct: 101 }), /Invalid/);
+  assert.equal(analysisOptions('get_tilt_profile', {}).tiltLimitDeg, 5);
+  assert.throws(() => analysisOptions('get_tilt_profile', { tiltLimitDeg: 0 }), /Invalid/);
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
