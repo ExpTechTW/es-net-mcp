@@ -16,7 +16,8 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_signal_quality', 'get_noise_hourly_profile', 'get_signal_quality_timeline', 'get_spectral_trend',
   'get_noise_spectrum_pdf', 'get_data_presence_map', 'get_event_similarity',
   'get_latency_profile', 'get_alert_load_forecast', 'get_event_trend',
-  'get_recording_segments', 'get_data_recovery', 'get_restart_impact', 'get_daily_report'];
+  'get_recording_segments', 'get_data_recovery', 'get_restart_impact',
+  'get_power_profile', 'get_network_profile', 'get_daily_digest', 'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
 const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
@@ -62,7 +63,7 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 64);
+    assert.equal(new Set(tools).size, 67);
     assert.ok(tools.includes('get_gap_diagnostics'));
     assert.ok(tools.includes('get_performance_diagnostics'));
     const diagnostics = (await tool('get_gap_diagnostics')).structuredContent;
@@ -1202,6 +1203,100 @@ async function testRecordingRecovery() {
   } finally { pending.close(); fs.rmSync(dir2, { recursive: true, force: true, maxRetries: 5 }); }
 }
 
+async function testPowerNetworkDigest() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-site-'));
+  const file = path.join(dir, 'site.db');
+  try {
+    const seed = openStoreSafe({ dbPath: file, retentionDays: 0 });
+    assert.ok(seed.enabled, seed.reason);
+    for (let i = 0; i < 60; i++) {
+      const at = start + i * 30000;
+      seed.insertFrame({ receivedAt: at, ts: at, frameId: i, x: [i === 30 ? 12 : 1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+    }
+    seed.close();
+    // Status rows are written at Date.now(), so history is seeded on a second
+    // connection the same way the restart fixtures do it.
+    const { DatabaseSync } = await import('node:sqlite');
+    const raw = new DatabaseSync(file);
+    const status = raw.prepare('INSERT INTO status_log (ts, uptime_s, rssi, vin, iin) VALUES (?,?,?,?,?)');
+    for (let m = 0; m < 180; m++) {
+      const at = start + m * 60000;
+      const vin = m >= 60 && m < 63 ? 4.2 : 5.0;
+      const rssi = m >= 120 && m < 125 ? -88 : -60;
+      status.run(at, m === 100 ? 10 : 100 + m * 60, rssi, vin, 0.18);
+    }
+    const gap = raw.prepare('INSERT INTO gap_log (at_ms, kind, missing_ids, details) VALUES (?,?,?,?)');
+    gap.run(start + 90 * 60000, 'disconnect', 0, JSON.stringify({ reason: 'timeout' }));
+    gap.run(start + 91 * 60000, 'stall', 2, JSON.stringify({}));
+    raw.close();
+
+    const store = openStoreSafe({ dbPath: file, retentionDays: 0 });
+    try {
+      const range = { from: start, to: start + 180 * 60000 };
+      const power = await store.runAnalysis('get_power_profile', { ...range, buckets: 6 });
+      assert.equal(power.statusRows, 180);
+      assert.equal(power.buckets.length, 6);
+      assert.equal(power.buckets[0].current.mean, 0.18);
+      assert.equal(power.buckets[2].voltage.min, 4.2, 'the third bucket holds the brownout');
+      assert.equal(power.brownouts.count, 1);
+      assert.equal(power.brownouts.longestMs, 180000);
+      assert.equal(power.brownouts.list[0].min, 4.2);
+      assert.equal(power.level, 'warning');
+      assert.deepEqual(power.warnings, ['brownout']);
+      assert.ok(power.voltageRange.spread < 0.5, 'a brief sag does not make the rail unstable');
+      const noBrownout = await store.runAnalysis('get_power_profile', { ...range, buckets: 6, lowVoltage: 4 });
+      assert.equal(noBrownout.brownouts.count, 0);
+      assert.equal(noBrownout.level, 'ok');
+      assert.deepEqual(noBrownout.warnings, []);
+
+      const network = await store.runAnalysis('get_network_profile', { ...range, buckets: 6 });
+      assert.equal(network.statusRows, 180);
+      assert.equal(network.weakWindows.count, 1);
+      assert.equal(network.weakWindows.longestMs, 300000);
+      assert.equal(network.weakWindows.list[0].min, -88);
+      assert.equal(network.disconnects, 1);
+      assert.equal(network.stalls, 1);
+      assert.equal(network.level, 'warning');
+      assert.deepEqual(network.warnings, ['weak_signal', 'reconnects', 'receiver_stalls']);
+      assert.equal(network.buckets[4].rssi.min, -88, 'the fifth bucket holds the weak window');
+      const strict = await store.runAnalysis('get_network_profile', { ...range, buckets: 6, weakRssi: -90 });
+      assert.equal(strict.weakWindows.count, 0);
+      assert.ok(!strict.warnings.includes('weak_signal'));
+      assert.ok(strict.warnings.includes('reconnects'));
+
+      const digest = await store.runAnalysis('get_daily_digest', { ...range, frameMs: 30000 });
+      assert.equal(digest.dayCount, 1);
+      assert.equal(digest.totals.frames, 60);
+      assert.equal(digest.totals.validFrames, 60);
+      assert.equal(digest.totals.triggeredFrames, 1);
+      assert.equal(digest.totals.restarts, 1, 'the uptime drop at minute 100 counts as a restart');
+      assert.equal(digest.totals.gapIncidents, 2);
+      assert.equal(digest.totals.missingIds, 2);
+      const day = digest.days[0];
+      assert.equal(day.frames, 60);
+      assert.equal(day.coveragePct, 16.67, '60 frames against the 360 expected in three hours');
+      assert.equal(day.maxPga, 12);
+      assert.equal(day.level, 'warning');
+      assert.ok(day.warnings.includes('low_coverage'));
+      assert.ok(day.warnings.includes('restart'));
+      assert.ok(day.warnings.includes('gaps'));
+      assert.equal(digest.worstDay.date, day.date);
+      assert.equal(digest.level, 'warning');
+
+      const emptyRange = { from: start + 30 * 86400000, to: start + 31 * 86400000 };
+      const noPower = await store.runAnalysis('get_power_profile', { ...emptyRange, buckets: 4 });
+      assert.equal(noPower.level, 'unknown');
+      assert.deepEqual(noPower.warnings, ['no_status']);
+      const noNetwork = await store.runAnalysis('get_network_profile', { ...emptyRange, buckets: 4 });
+      assert.equal(noNetwork.level, 'unknown');
+      assert.deepEqual(noNetwork.warnings, ['no_status']);
+      const noDigest = await store.runAnalysis('get_daily_digest', emptyRange);
+      assert.equal(noDigest.level, 'unknown');
+      assert.deepEqual(noDigest.warnings, ['no_frames']);
+    } finally { store.close(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
+}
+
 if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
   // The receiver has its own fetch. Keep it on a silent local fixture.
@@ -1279,6 +1374,14 @@ if (!isMainThread) {
   assert.equal(analysisOptions('get_restart_impact', {}).graceMs, 60000);
   assert.equal(analysisOptions('get_restart_impact', {}).limit, 20);
   assert.throws(() => analysisOptions('get_restart_impact', { graceMs: -1 }), /Invalid/);
+  assert.equal(analysisOptions('get_power_profile', {}).buckets, 48);
+  assert.equal(analysisOptions('get_power_profile', {}).lowVoltage, 4.5);
+  assert.throws(() => analysisOptions('get_power_profile', { buckets: 1 }), /Invalid/);
+  assert.throws(() => analysisOptions('get_power_profile', { lowVoltage: 0 }), /Invalid/);
+  assert.equal(analysisOptions('get_network_profile', {}).weakRssi, -80);
+  assert.throws(() => analysisOptions('get_network_profile', { weakRssi: 5 }), /Invalid/);
+  assert.equal(analysisOptions('get_daily_digest', {}).utcOffsetMinutes, 480);
+  assert.equal(analysisOptions('get_daily_digest', {}).threshold, 8);
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
@@ -1297,6 +1400,7 @@ if (!isMainThread) {
       await testNoisePdfPresenceAndSimilarity();
       await testOpsTrends();
       await testRecordingRecovery();
+      await testPowerNetworkDigest();
       testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');

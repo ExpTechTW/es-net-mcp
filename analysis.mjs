@@ -169,6 +169,22 @@ export const ANALYSIS_TOOLS = [
     graceMs: integer(0, 3600000, 60000, 'Maximum wait for the next valid frame before reporting a gap.'),
     limit: integer(1, 200, 20, 'Maximum restarts to return, newest first.'),
   }),
+  tool('get_power_profile', 'Supply voltage and current over the range: per-bucket mean/min/max, brownout windows below lowVoltage, and how stable the rail was.', {
+    ...range,
+    buckets: integer(2, 500, 48, 'Number of equal buckets the range is split into.'),
+    lowVoltage: { type: 'number', exclusiveMinimum: 0, default: 4.5, description: 'Voltage at or below which a status row counts as a brownout, in the units the device reports.' },
+    limit: integer(1, 200, 20, 'Maximum brownout windows to list, longest first.'),
+  }),
+  tool('get_network_profile', 'WiFi signal quality over the range: per-bucket RSSI mean/p50/p95, weak-signal windows, and the disconnect or stall diagnostics recorded by the receiver.', {
+    ...range,
+    buckets: integer(2, 500, 48, 'Number of equal buckets the range is split into.'),
+    weakRssi: integer(-120, 0, -80, 'RSSI at or below this value counts as a weak signal, in dBm.'),
+    limit: integer(1, 200, 20, 'Maximum weak-signal windows to list, longest first.'),
+  }),
+  tool('get_daily_digest', 'One row per local day: frames, valid frames and coverage, peak PGA, triggers, saved events, restarts and recorded gaps, so a week can be read in one call.', {
+    ...range, ...cadence, threshold: trigger.threshold,
+    utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset for the day boundaries, default Taiwan UTC+8.'),
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -1883,6 +1899,212 @@ function eventTrend(db, o) {
   };
 }
 
+// Runs of consecutive bad status readings. The device reports about once a
+// minute, so readings less than two minutes apart belong to the same window.
+function thresholdWindows(bad, limit) {
+  const runs = [];
+  let run = null;
+  for (const r of bad) {
+    if (run && r.ts - run.last <= 2 * 60000) {
+      run.to = r.ts; run.last = r.ts; run.rows++;
+      run.min = Math.min(run.min, r.value);
+      run.max = Math.max(run.max, r.value);
+    } else {
+      run = { from: r.ts, to: r.ts, last: r.ts, rows: 1, min: r.value, max: r.value };
+      runs.push(run);
+    }
+  }
+  const round = v => +v.toPrecision(6);
+  const list = runs
+    .map(w => ({ from: iso(w.from), to: iso(w.to), durationMs: w.to - w.from + 60000,
+      rows: w.rows, min: round(w.min), max: round(w.max) }))
+    .sort((a, b) => b.durationMs - a.durationMs)
+    .slice(0, limit);
+  return {
+    count: runs.length,
+    longestMs: runs.reduce((m, w) => Math.max(m, w.to - w.from + 60000), 0),
+    list,
+  };
+}
+
+function powerProfile(db, o) {
+  const bucketMs = Math.max(1, Math.round((o.to - o.from) / o.buckets));
+  const bucket = `CAST((ts - ?) / ? AS INTEGER)`;
+  const rows = db.prepare(`SELECT ${bucket} AS b, COUNT(*) AS rows, AVG(vin) AS meanV, MIN(vin) AS minV,
+      MAX(vin) AS maxV, AVG(iin) AS meanI, MAX(iin) AS maxI
+    FROM status_log WHERE ts >= ? AND ts < ? AND vin IS NOT NULL GROUP BY b ORDER BY b`)
+    .all(o.from, bucketMs, o.from, o.to);
+  const bad = db.prepare(`SELECT ts, vin FROM status_log
+    WHERE ts >= ? AND ts < ? AND vin IS NOT NULL AND vin <= ? ORDER BY ts`)
+    .all(o.from, o.to, o.lowVoltage);
+  const total = rows.reduce((s, r) => s + r.rows, 0);
+  const round = v => v == null || !Number.isFinite(v) ? null : +Number(v).toPrecision(6);
+  const buckets = rows.map(r => ({
+    from: iso(o.from + r.b * bucketMs),
+    rows: r.rows,
+    voltage: { mean: round(r.meanV), min: round(r.minV), max: round(r.maxV) },
+    current: { mean: round(r.meanI), max: round(r.maxI) },
+  }));
+  const brownouts = thresholdWindows(bad.map(r => ({ ts: r.ts, value: r.vin })), o.limit);
+  const means = buckets.map(b => b.voltage.mean).filter(v => v != null);
+  const spread = means.length > 1 ? Math.max(...means) - Math.min(...means) : 0;
+  const warnings = [];
+  if (!total) warnings.push('no_status');
+  if (brownouts.count) warnings.push('brownout');
+  if (spread > 0.5) warnings.push('unstable_voltage');
+  return {
+    from: iso(o.from), to: iso(o.to), bucketCount: o.buckets, bucketMs,
+    statusRows: total, lowVoltage: o.lowVoltage,
+    voltageRange: means.length ? { min: round(Math.min(...means)), max: round(Math.max(...means)), spread: round(spread) } : null,
+    buckets, brownouts,
+    level: !total ? 'unknown' : brownouts.count ? 'warning' : 'ok', warnings,
+  };
+}
+
+function networkProfile(db, o) {
+  const bucketMs = Math.max(1, Math.round((o.to - o.from) / o.buckets));
+  const rows = db.prepare(`WITH raw AS (
+      SELECT CAST((ts - ?) / ? AS INTEGER) AS b, rssi FROM status_log
+      WHERE ts >= ? AND ts < ? AND rssi IS NOT NULL
+    ), ranked AS (
+      SELECT b, rssi, ROW_NUMBER() OVER (PARTITION BY b ORDER BY rssi) AS pos, COUNT(*) OVER (PARTITION BY b) AS total FROM raw
+    ) SELECT b, COUNT(*) AS rows, AVG(rssi) AS mean, MIN(rssi) AS min, MAX(rssi) AS max,
+      MAX(CASE WHEN pos = CAST(total * 0.5 + 0.999999 AS INTEGER) THEN rssi END) AS p50,
+      MAX(CASE WHEN pos = CAST(total * 0.95 + 0.999999 AS INTEGER) THEN rssi END) AS p95
+    FROM ranked GROUP BY b ORDER BY b`).all(o.from, bucketMs, o.from, o.to);
+  const weak = db.prepare(`SELECT ts, rssi FROM status_log
+    WHERE ts >= ? AND ts < ? AND rssi IS NOT NULL AND rssi <= ? ORDER BY ts`)
+    .all(o.from, o.to, o.weakRssi);
+  let kinds = [];
+  try {
+    kinds = db.prepare(`SELECT kind, COUNT(*) AS n FROM gap_log
+      WHERE at_ms >= ? AND at_ms < ? AND kind IN ('disconnect', 'stall', 'receiver_stopped')
+      GROUP BY kind`).all(o.from, o.to);
+  } catch { kinds = []; }
+  const total = rows.reduce((s, r) => s + r.rows, 0);
+  const counts = Object.fromEntries(kinds.map(k => [k.kind, k.n]));
+  const round = v => v == null || !Number.isFinite(v) ? null : +Number(v).toPrecision(6);
+  const buckets = rows.map(r => ({
+    from: iso(o.from + r.b * bucketMs),
+    rows: r.rows,
+    rssi: { mean: round(r.mean), p50: round(r.p50), p95: round(r.p95), min: round(r.min), max: round(r.max) },
+  }));
+  const weakWindows = thresholdWindows(weak.map(r => ({ ts: r.ts, value: r.rssi })), o.limit);
+  const warnings = [];
+  if (!total) warnings.push('no_status');
+  if (weakWindows.count) warnings.push('weak_signal');
+  if (counts.disconnect) warnings.push('reconnects');
+  if (counts.stall) warnings.push('receiver_stalls');
+  return {
+    from: iso(o.from), to: iso(o.to), bucketCount: o.buckets, bucketMs,
+    statusRows: total, weakRssi: o.weakRssi,
+    buckets, weakWindows,
+    disconnects: counts.disconnect ?? 0, stalls: counts.stall ?? 0, receiverStops: counts.receiver_stopped ?? 0,
+    level: !total ? 'unknown' : warnings.length ? 'warning' : 'ok', warnings,
+  };
+}
+
+function dailyDigest(db, o) {
+  const shift = o.utcOffsetMinutes * 60000;
+  const dayIndex = `CAST(((recv_at + ?) / 86400000) AS INTEGER)`;
+  const frameRows = db.prepare(`SELECT ${dayIndex} AS d, COUNT(*) AS frames,
+      SUM(CASE WHEN ${valid} THEN 1 ELSE 0 END) AS validFrames,
+      MAX(CASE WHEN ${valid} THEN pga END) AS maxPga,
+      SUM(CASE WHEN ${valid} AND pga >= ? THEN 1 ELSE 0 END) AS triggered
+    FROM frames WHERE ${windowSql} GROUP BY d ORDER BY d`).all(shift, o.threshold, o.from, o.to);
+  const status = db.prepare('SELECT ts, uptime_s AS uptimeS FROM status_log WHERE ts >= ? AND ts < ? ORDER BY ts')
+    .all(o.from, o.to);
+  let gaps = [];
+  try {
+    gaps = db.prepare('SELECT at_ms AS atMs, missing_ids AS missingIds FROM gap_log WHERE at_ms >= ? AND at_ms < ?')
+      .all(o.from, o.to);
+  } catch { gaps = []; }
+  let events = [];
+  try {
+    events = db.prepare('SELECT start_at AS startAt FROM events WHERE start_at >= ? AND start_at < ?')
+      .all(o.from, o.to);
+  } catch { events = []; }
+  const dayOf = ms => Math.floor((ms + shift) / DAY);
+  const restarts = new Map();
+  for (let i = 1; i < status.length; i++) {
+    if (status[i].uptimeS < status[i - 1].uptimeS) {
+      const d = dayOf(status[i].ts);
+      restarts.set(d, (restarts.get(d) ?? 0) + 1);
+    }
+  }
+  const gapCount = new Map();
+  const gapMissing = new Map();
+  for (const g of gaps) {
+    const d = dayOf(g.atMs);
+    gapCount.set(d, (gapCount.get(d) ?? 0) + 1);
+    gapMissing.set(d, (gapMissing.get(d) ?? 0) + (g.missingIds ?? 0));
+  }
+  const saved = new Map();
+  for (const e of events) {
+    const d = dayOf(e.startAt);
+    saved.set(d, (saved.get(d) ?? 0) + 1);
+  }
+  const frames = new Map(frameRows.map(r => [r.d, r]));
+  const round = v => v == null || !Number.isFinite(v) ? null : +Number(v).toPrecision(6);
+  const firstDay = Math.floor((o.from + shift) / DAY);
+  const lastDay = Math.floor((o.to - 1 + shift) / DAY);
+  const days = [];
+  for (let d = firstDay; d <= lastDay; d++) {
+    // A day at the edge of the query is only measured over the part that was asked for.
+    const from = Math.max(o.from, d * DAY - shift);
+    const to = Math.min(o.to, (d + 1) * DAY - shift);
+    const r = frames.get(d);
+    const validFrames = r ? Number(r.validFrames || 0) : 0;
+    const expected = Math.max(1, Math.ceil((to - from) / o.frameMs));
+    const coveragePct = +Math.min(100, 100 * validFrames / expected).toFixed(2);
+    const restartsToday = restarts.get(d) ?? 0;
+    const gapIncidents = gapCount.get(d) ?? 0;
+    const framesToday = r ? r.frames : 0;
+    const warnings = [];
+    if (!framesToday) warnings.push('no_frames');
+    if (framesToday && coveragePct < 95) warnings.push('low_coverage');
+    if (restartsToday) warnings.push('restart');
+    if (gapIncidents) warnings.push('gaps');
+    days.push({
+      date: iso(d * DAY - shift).slice(0, 10),
+      from: iso(from), to: iso(to),
+      frames: framesToday, validFrames, coveragePct,
+      maxPga: r ? round(r.maxPga) : null,
+      triggeredFrames: r ? Number(r.triggered || 0) : 0,
+      events: saved.get(d) ?? 0,
+      restarts: restartsToday,
+      gapIncidents,
+      missingIds: gapMissing.get(d) ?? 0,
+      level: !framesToday ? 'unknown' : warnings.length ? 'warning' : 'ok',
+      warnings,
+    });
+  }
+  const totals = days.reduce((t, d) => ({
+    frames: t.frames + d.frames,
+    validFrames: t.validFrames + d.validFrames,
+    triggeredFrames: t.triggeredFrames + d.triggeredFrames,
+    events: t.events + d.events,
+    restarts: t.restarts + d.restarts,
+    gapIncidents: t.gapIncidents + d.gapIncidents,
+    missingIds: t.missingIds + d.missingIds,
+  }), { frames: 0, validFrames: 0, triggeredFrames: 0, events: 0, restarts: 0, gapIncidents: 0, missingIds: 0 });
+  const withFrames = days.filter(d => d.frames);
+  const worst = withFrames.length ? withFrames.reduce((a, b) => (b.coveragePct < a.coveragePct ? b : a)) : null;
+  const warnings = [];
+  if (!withFrames.length) warnings.push('no_frames');
+  if (withFrames.length && withFrames.length < days.length) warnings.push('days_without_frames');
+  if (days.some(d => d.restarts)) warnings.push('restarts');
+  if (days.some(d => d.gapIncidents)) warnings.push('gaps');
+  return {
+    from: iso(o.from), to: iso(o.to), utcOffsetMinutes: o.utcOffsetMinutes,
+    threshold: o.threshold, dayCount: days.length,
+    totals, worstDay: worst ? { date: worst.date, coveragePct: worst.coveragePct } : null,
+    days,
+    level: !withFrames.length ? 'unknown' : warnings.length ? 'warning' : 'ok',
+    warnings,
+  };
+}
+
 const EARTH_RADIUS_KM = 6371;
 const P_VELOCITY_KMS = 6.5;
 const S_VELOCITY_KMS = 3.5;
@@ -2031,6 +2253,9 @@ export function analyze(db, name, o) {
     case 'get_recording_segments': return { ...bounds, ...recordingSegments(db, o) };
     case 'get_data_recovery': return { ...bounds, ...dataRecovery(db, o) };
     case 'get_restart_impact': return { ...bounds, ...restartImpact(db, o) };
+    case 'get_power_profile': return { ...bounds, ...powerProfile(db, o) };
+    case 'get_network_profile': return { ...bounds, ...networkProfile(db, o) };
+    case 'get_daily_digest': return { ...bounds, ...dailyDigest(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

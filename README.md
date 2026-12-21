@@ -286,11 +286,14 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_recording_segments` | 連續錄製區段：依允許的最大間隔把有效幀切成一段段，附最長一段、各段幀數與樣本數，以及區間被覆蓋的百分比 |
 | `get_data_recovery` | 彙整 `gap_log` 的缺號、重連、停滯、解碼失敗與寫入重試，並用實際落庫的重播幀核對缺號是否補回 |
 | `get_restart_impact` | 由狀態歷史的運行秒數下降找出裝置重啟，對照重啟後下一幀；觀察時間尚未超過寬限期的重啟標為等待中 |
+| `get_power_profile` | 電源供應的逐段統計：電壓與電流的平均／最小／最大，低於 `lowVoltage` 時列出低電壓區段與電壓穩定度 |
+| `get_network_profile` | WiFi 訊號品質：逐段 RSSI 平均／P50／P95，弱訊號區段，以及接收端記錄的斷線與停滯次數 |
+| `get_daily_digest` | 每個當地日期一列的每日摘要：幀數、有效幀與覆蓋率、最大 PGA、觸發數、已存事件、重啟與缺口 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-以上 33 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+以上 36 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
 
@@ -334,6 +337,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 這一天錄製被中斷過幾次、最長一段多久 | `get_recording_segments` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00"}` |
 | 上次補回的缺號補回了多少 | `get_data_recovery` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00"}` |
 | 裝置重啟後有沒有真的掉資料 | `get_restart_impact` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00"}` |
+| 電池或電源供應這幾天穩不穩 | `get_power_profile` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":48,"lowVoltage":4.5}` |
+| WiFi 訊號什麼時候變差、有沒有斷線 | `get_network_profile` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":48,"weakRssi":-80}` |
+| 這週每天資料掉多少、有沒有重啟 | `get_daily_digest` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00"}` |
 | 裝置時鐘是不是一天比一天慢 | `get_latency_profile` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":24}` |
 | 這個門檻加 30 秒冷卻一天會叫幾次 | `get_alert_load_forecast` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","threshold":8,"cooldownMs":30000}` |
 | 這週事件是不是變多了 | `get_event_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","interval":"day"}` |
@@ -484,6 +490,14 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 `get_data_recovery` 彙整 `gap_log` 的缺口診斷（見 `get_gap_diagnostics` 的即時與歷史來源）：`counts` 依 `kind` 計數，`missingIds` 是所有缺號紀錄的總和，`reconnects`（`disconnect`）、`stalls`（`stall`）、`writerRetries`（`writer_retry`）與 `droppedFrames`（寫入重試期間掉落的幀）分別統計。`recoveredIds` 不是看裝置宣告了什麼範圍，而是逐幀核對：先由 `missing_ids` 的 `firstMissingId`–`lastMissingId` 記下被跳過的幀號（同一開機期間累積，`boot_change` 或 `receiver_stopped` 會清空，因為新開機可能重用幀號），再看之後的 `replay_frame` 或帶 `replayed: true` 的診斷，其 `frameId` 落在被跳過的範圍內、`replayed` 為真、且 `frames` 表裡確實有 `recv_at` 等於診斷時間、`frame_id` 與裝置時間都相符的那一列，才計入一次（同一幀號只算一次）。`recoveryPct` 是 `recoveredIds` 對 `missingIds` 的百分比。`incidents` 列出最近 `limit` 筆原始事件，最新在前。缺號沒有全部補回時回報 `unrecovered_ids`，有解碼失敗或掉幀時回報 `decode_errors`／`frames_dropped`，`gap_log` 表不存在或區間內沒有任何事件時回傳空結果與 `no_gap_log`／`no_incidents`。**只宣告重播範圍不算補回，核對的是真的寫進資料庫的重播幀；即使補回，也只代表那個幀號有了新的一列，不代表內容一定等於原本遺漏的那一幀。**
 
 `get_restart_impact` 掃 `status_log` 的 `uptimeS`，相鄰兩列若後者較小就記為一次裝置重啟；每次重啟再去找該時間點之後的第一個有效幀，得到 `gapMs`。可觀察的終點 `observedTo` 取查詢 `to` 與現在時間（`now + 1`）的較小者。若之後有有效幀且間隔不超過 `graceMs`（預設 60,000 ms），`dataLost` 為 `false`；若間隔超過 `graceMs`，或到 `observedTo` 都還沒等到幀而 `observedTo` 已經超過 `at + graceMs`，`dataLost` 為 `true`；若還沒等到幀但 `observedTo` 仍在 `at + graceMs` 之內，則 `pending` 為 `true`、不算掉資料。`restartsWithDataLoss` 是有掉資料的重啟次數，`restartsPending` 是等待中的次數，`longestGapMs` 是已知缺口中的最大值，`restartList` 依 `limit` 由新到舊列出每次重啟的 `at`／`fromS`／`toS`／`nextFrameAt`／`gapMs`／`pending`／`dataLost`。`level` 為 `warning` 表示有 `restart_lost_data`，`unknown` 用於沒有狀態列或仍有等待中的重啟，否則為 `ok`。這裡的「缺口」是相對裝置回報的運行秒數而言；若裝置只間歇送出狀態列而實際資料一直進來，`gapMs` 會偏小而 `dataLost` 自然為 `false`。沒有狀態列時回 `no_status`，有狀態列但找不到運行秒數下降時回 `no_restarts` 且 `level` 為 `ok`。
+
+**站點健康**
+
+`get_power_profile` 讀 `status_log` 的 `vin`／`iin`，把區間等分成 `buckets`（預設 48）段，逐段回報電壓與電流的 `mean`／`min`／`max`，並把低於 `lowVoltage`（預設 4.5）的列合併成連續區段：相距不超過兩分鐘視為同一段，`durationMs` 含最後一列的一分鐘。`brownouts` 給區段數、最長一段與依長度排序的前 `limit` 段；`voltageRange` 給整段的最小／最大／極差。電壓均值極差超過 0.5 時回報 `unstable_voltage`，有低電壓區段回報 `brownout`（`level` 為 `warning`），完全沒有狀態列回報 `no_status`。狀態列每分鐘一列，因此低電壓的持續時間最多只能精確到分鐘。
+
+`get_network_profile` 同樣切段，對 `status_log.rssi` 做逐段 `mean`／`p50`／`p95`／`min`／`max`（P50、P95 用最近秩法），並把 ≤ `weakRssi`（預設 −80 dBm）的列合併成弱訊號區段。`gap_log` 中 `disconnect`／`stall`／`receiver_stopped` 的次數分別列為 `disconnects`／`stalls`／`receiverStops`，對應 `reconnects`／`receiver_stalls` 警示。`level` 在完全沒有狀態列時為 `unknown`，有任一警示為 `warning`。刻意不讀 `net_log`：它含 SSID／BSSID 等身分欄位，只有 `--db-identity` 時才存在且受脫敏控制。
+
+`get_daily_digest` 依 `utcOffsetMinutes`（預設 480）把區間切成當地日，每天一列：`frames`、`validFrames`、`coveragePct`（有效幀對 `frameMs` 預期的百分比，最高 100%）、`maxPga`、`triggeredFrames`（PGA ≥ `threshold`）、`events`（以 `start_at` 落在該日計）、`restarts`（`uptime_s` 下降）、`gapIncidents` 與 `missingIds`（來自 `gap_log`）。區間邊緣的日期只按實際查詢到的部分計算覆蓋率，不會被整日長度稀釋。每日的 `warnings` 有 `no_frames`、`low_coverage`（低於 95%）、`restart`、`gaps`；回傳另附 `totals`、`worstDay`（覆蓋率最低且有幀的一天）與整體 `warnings`（`no_frames`／`days_without_frames`／`restarts`／`gaps`）。沒有 `events`／`gap_log` 表時以空值計，不報錯。
 
 每一幀 DATA 在 SQLite 存一列，STATUS 按接收當下的分鐘存一列。主執行緒收到解碼結果就更新 RAM、串流訂閱和 PGA 告警。SQLite 的波形打包、批次交易和保留期清理在獨立執行緒執行。即使 SQLite 在等待寫鎖，`get_sample_window`、`get_latest_samples` 和 `get_connection_status` 仍可使用。啟動後 RAM 從空白開始，預設保留 30 分鐘，最多 3,600 幀，密集補送或自訂較小的 `--history-cap` 會縮短可用時間。
 
