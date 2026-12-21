@@ -211,7 +211,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 收到得比較晚 | `{"kind":"receive_gap"}` | 比對 `receiveIntervalMs` 與 `deviceIntervalMs`。接收間隔超過 750 ms 就會記錄，與健康告警採用的顯著缺口門檻分開 |
 | SQLite 重試或淘汰 | `{"source":"memory","limit":20}` | 查看 `writer_retry`、`writer_overflow` 和 `pendingFrames`。`dispatchLagMs` 是接收執行緒到主執行緒的耗時 |
 
-另外記錄 `missing_id`、`duplicate`、`sequence_anomaly`、`decode_error`、`boot_change`、`stall`、`disconnect` 及執行緒異常退出。`atMs` 為 Unix 毫秒。`endpoint` 只記端點順序，診斷不保存 URL、boot ID、網路識別欄位或原始波形。
+另外記錄 `missing_id`、`duplicate`、`sequence_anomaly`、`replay_frame`（裝置重播範圍內、補進來的新幀）、`decode_error`、`boot_change`、`stall`、`disconnect` 及執行緒異常退出。`atMs` 為 Unix 毫秒。`endpoint` 只記端點順序，診斷不保存 URL、boot ID、網路識別欄位或原始波形。
 
 ### 效能診斷
 
@@ -284,8 +284,8 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_alert_load_forecast` | 套用門檻與冷卻後的警報量：觸發幀數、實際警報、被冷卻抑制的次數與逐日明細 |
 | `get_event_trend` | 已存事件隨時間的發生率：按當地日或週分組的筆數、峰值 PGA、平均持續時間與平均觸發幀數 |
 | `get_recording_segments` | 連續錄製區段：依允許的最大間隔把有效幀切成一段段，附最長一段、各段幀數與樣本數，以及區間被覆蓋的百分比 |
-| `get_data_recovery` | 彙整 `gap_log`：缺號、重連、停滯、解碼失敗與寫入重試的次數，缺號中有多少後來被重播補回 |
-| `get_restart_impact` | 由狀態歷史的運行秒數下降找出裝置重啟，對照重啟後下一幀的間隔，指出哪些重啟真的造成資料缺口 |
+| `get_data_recovery` | 彙整 `gap_log` 的缺號、重連、停滯、解碼失敗與寫入重試，並用實際落庫的重播幀核對缺號是否補回 |
+| `get_restart_impact` | 由狀態歷史的運行秒數下降找出裝置重啟，對照重啟後下一幀；觀察時間尚未超過寬限期的重啟標為等待中 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
@@ -479,11 +479,11 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 
 **錄製連續性與恢復**
 
-`get_recording_segments` 只採有效幀（離線、錯誤、空幀與無 PGA 的列不算），依接收時間排序後，兩幀相隔超過 `maxGapMs`（預設 1,500 ms，也就是約三個幀距）就切段。每段給 `from`／`to`／`durationMs`／`frames`／`samples`／`maxPga`，`segmentList` 依持續時間由長到短列出前 `limit` 段，`longest` 是最長的一段，`coveragePct` 是所有區段時長合計佔整個查詢範圍的百分比（不做幀距補償）。只有一段時 `level` 為 `ok`；出現多段時為 `warning` 並回報 `recording_interrupted`，完全沒有有效幀時為 `unknown` 與 `no_frames`。把 `maxGapMs` 調大可以把短暫掉幀合併成同一段，適合用來回答「整段到底斷過幾次」；`coveragePct` 不考慮查詢範圍外是否本來就沒有資料。
+`get_recording_segments` 只採有效幀（離線、錯誤、空幀與無 PGA 的列不算），依接收時間排序後，兩幀相隔超過 `maxGapMs`（預設 1,500 ms，也就是約三個幀距）就切段。每段給 `from`／`to`／`durationMs`／`frames`／`samples`／`maxPga`，`segmentList` 依持續時間由長到短列出前 `limit` 段，`longest` 是最長的一段，`coveragePct` 是所有區段時長合計佔整個查詢範圍的百分比。每段尾端以最後一幀加一個 `frameMs` 估計，但不會越過下一段的起點或查詢範圍的 `to`，所以相鄰段不會重疊、覆蓋率不會超過 100%。只有一段時 `level` 為 `ok`；出現多段時為 `warning` 並回報 `recording_interrupted`，完全沒有有效幀時為 `unknown` 與 `no_frames`。把 `maxGapMs` 調大可以把短暫掉幀合併成同一段，適合用來回答「整段到底斷過幾次」；`coveragePct` 不考慮查詢範圍外是否本來就沒有資料。
 
-`get_data_recovery` 彙整 `gap_log` 的缺口診斷（見 `get_gap_diagnostics` 的即時與歷史來源）：`counts` 依 `kind` 計數，`missingIds` 是所有缺號紀錄的總和，`recoveredIds` 則是缺號中後來落在裝置回報的 `: replay` 範圍（`details.advertisedRange` 與 `firstMissingId`／`frameId` 重疊的區間）內的數量，`recoveryPct` 為其占比。`reconnects`（`disconnect`）、`stalls`（`stall`）、`writerRetries` 與 `droppedFrames`（寫入重試期間掉落的幀）分別統計。`incidents` 列出最近 `limit` 筆原始事件，最新在前。缺號沒有全部補回時回報 `unrecovered_ids`，有解碼失敗或掉幀時回報 `decode_errors`／`frames_dropped`，`gap_log` 不存在或區間內沒有任何事件時回傳空結果與 `no_gap_log`／`no_incidents`。**已補回只代表裝置後來重播覆蓋了那些幀號，不代表內容一定等於原本遺漏的那一幀。**
+`get_data_recovery` 彙整 `gap_log` 的缺口診斷（見 `get_gap_diagnostics` 的即時與歷史來源）：`counts` 依 `kind` 計數，`missingIds` 是所有缺號紀錄的總和，`reconnects`（`disconnect`）、`stalls`（`stall`）、`writerRetries`（`writer_retry`）與 `droppedFrames`（寫入重試期間掉落的幀）分別統計。`recoveredIds` 不是看裝置宣告了什麼範圍，而是逐幀核對：先由 `missing_ids` 的 `firstMissingId`–`lastMissingId` 記下被跳過的幀號（同一開機期間累積，`boot_change` 或 `receiver_stopped` 會清空，因為新開機可能重用幀號），再看之後的 `replay_frame` 或帶 `replayed: true` 的診斷，其 `frameId` 落在被跳過的範圍內、`replayed` 為真、且 `frames` 表裡確實有 `recv_at` 等於診斷時間、`frame_id` 與裝置時間都相符的那一列，才計入一次（同一幀號只算一次）。`recoveryPct` 是 `recoveredIds` 對 `missingIds` 的百分比。`incidents` 列出最近 `limit` 筆原始事件，最新在前。缺號沒有全部補回時回報 `unrecovered_ids`，有解碼失敗或掉幀時回報 `decode_errors`／`frames_dropped`，`gap_log` 表不存在或區間內沒有任何事件時回傳空結果與 `no_gap_log`／`no_incidents`。**只宣告重播範圍不算補回，核對的是真的寫進資料庫的重播幀；即使補回，也只代表那個幀號有了新的一列，不代表內容一定等於原本遺漏的那一幀。**
 
-`get_restart_impact` 掃 `status_log` 的 `uptimeS`，相鄰兩列若後者較小就記為一次裝置重啟；每次重啟再去找該時間點之後的第一個有效幀，間隔（`gapMs`）超過 `graceMs`（預設 60,000 ms）或之後根本沒有有效幀時，`dataLost` 為 `true`。`restartsWithDataLoss` 是有掉資料的重啟次數，`longestGapMs` 是其中最大缺口，`restartList` 依 `limit` 由新到舊列出每次重啟的 `at`／`fromS`／`toS`／`nextFrameAt`／`gapMs`／`dataLost`。`graceMs` 設 0 會把任何一分一秒的間隔都算成掉資料，`graceMs` 調大則只抓真正長時間停擺的重啟。這裡的「缺口」是相對裝置回報的運行秒數而言；若裝置只間歇送出狀態列、實際資料仍一直進來，`gapMs` 會偏小而 `dataLost` 自然為 `false`。沒有狀態列時回 `no_status`，有狀態列但找不到運行秒數下降時回 `no_restarts` 且 `level` 為 `ok`。
+`get_restart_impact` 掃 `status_log` 的 `uptimeS`，相鄰兩列若後者較小就記為一次裝置重啟；每次重啟再去找該時間點之後的第一個有效幀，得到 `gapMs`。可觀察的終點 `observedTo` 取查詢 `to` 與現在時間（`now + 1`）的較小者。若之後有有效幀且間隔不超過 `graceMs`（預設 60,000 ms），`dataLost` 為 `false`；若間隔超過 `graceMs`，或到 `observedTo` 都還沒等到幀而 `observedTo` 已經超過 `at + graceMs`，`dataLost` 為 `true`；若還沒等到幀但 `observedTo` 仍在 `at + graceMs` 之內，則 `pending` 為 `true`、不算掉資料。`restartsWithDataLoss` 是有掉資料的重啟次數，`restartsPending` 是等待中的次數，`longestGapMs` 是已知缺口中的最大值，`restartList` 依 `limit` 由新到舊列出每次重啟的 `at`／`fromS`／`toS`／`nextFrameAt`／`gapMs`／`pending`／`dataLost`。`level` 為 `warning` 表示有 `restart_lost_data`，`unknown` 用於沒有狀態列或仍有等待中的重啟，否則為 `ok`。這裡的「缺口」是相對裝置回報的運行秒數而言；若裝置只間歇送出狀態列而實際資料一直進來，`gapMs` 會偏小而 `dataLost` 自然為 `false`。沒有狀態列時回 `no_status`，有狀態列但找不到運行秒數下降時回 `no_restarts` 且 `level` 為 `ok`。
 
 每一幀 DATA 在 SQLite 存一列，STATUS 按接收當下的分鐘存一列。主執行緒收到解碼結果就更新 RAM、串流訂閱和 PGA 告警。SQLite 的波形打包、批次交易和保留期清理在獨立執行緒執行。即使 SQLite 在等待寫鎖，`get_sample_window`、`get_latest_samples` 和 `get_connection_status` 仍可使用。啟動後 RAM 從空白開始，預設保留 30 分鐘，最多 3,600 幀，密集補送或自訂較小的 `--history-cap` 會縮短可用時間。
 

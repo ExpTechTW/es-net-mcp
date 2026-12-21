@@ -160,13 +160,13 @@ export const ANALYSIS_TOOLS = [
     maxGapMs: integer(500, 86400000, 1500, 'A gap longer than this ends one recording segment and starts the next.'),
     limit: integer(1, 500, 20, 'Maximum segments to return, longest first.'),
   }),
-  tool('get_data_recovery', 'Aggregate the recorded gap diagnostics: missing frame ids, reconnects, replays, stalls, decode failures and writer retries, and how many missing ids were recovered.', {
+  tool('get_data_recovery', 'Aggregate recorded gap diagnostics and verify previously skipped frame IDs against replayed frames stored in SQLite.', {
     ...range,
     limit: integer(1, 500, 20, 'Maximum individual incidents to list, most recent first.'),
   }),
-  tool('get_restart_impact', 'Device restarts from the status history and the data gaps that followed them: how long the device was down and whether the next frames arrived.', {
+  tool('get_restart_impact', 'Detect uptime drops in the status history and check when valid frames resumed, or whether observation ended before the grace period expired.', {
     ...range,
-    graceMs: integer(0, 3600000, 60000, 'A gap starting within this long after a restart counts as caused by it.'),
+    graceMs: integer(0, 3600000, 60000, 'Maximum wait for the next valid frame before reporting a gap.'),
     limit: integer(1, 200, 20, 'Maximum restarts to return, newest first.'),
   }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
@@ -246,7 +246,7 @@ export function analysisOptions(name, args, now = Date.now()) {
   if (name === 'get_adaptive_threshold' && !(o.quantile > 0.5 && o.quantile < 1)) {
     throw new Error('quantile must be above 0.5 and below 1');
   }
-  if (name === 'get_storage_forecast') o.now = now;
+  if (name === 'get_storage_forecast' || name === 'get_restart_impact') o.now = now;
   if (name === 'get_noise_hourly_profile' && args.from === undefined) {
     // One day of history gives each hour of day a single sample; a week shows the pattern.
     o.from = o.to - o.days * DAY;
@@ -1709,10 +1709,11 @@ function recordingSegments(db, o) {
   let current = null;
   for (const r of rows) {
     if (!current || r.recv_at - current.lastAt > o.maxGapMs) {
+      if (current) current.to = Math.min(current.to, r.recv_at);
       current = { from: r.recv_at, to: r.recv_at, lastAt: r.recv_at, frames: 0, samples: 0, maxPga: null };
       segments.push(current);
     }
-    current.to = r.recv_at + o.frameMs;
+    current.to = Math.min(o.to, r.recv_at + o.frameMs);
     current.lastAt = r.recv_at;
     current.frames++;
     current.samples += r.n;
@@ -1739,58 +1740,67 @@ function recordingSegments(db, o) {
 }
 
 function dataRecovery(db, o) {
-  let rows = null;
-  try {
-    rows = db.prepare(`SELECT at_ms AS atMs, kind, missing_ids AS missingIds, details
-      FROM gap_log WHERE at_ms >= ? AND at_ms < ? ORDER BY at_ms, id`).all(o.from, o.to);
-  } catch { rows = null; }
-  if (!rows) return {
-    from: iso(o.from), to: iso(o.to), total: 0, counts: {}, missingIds: 0, recoveredIds: 0,
-    recoveryPct: null, incidents: [], level: 'unknown', warnings: ['no_gap_log'],
-  };
-  const counts = {};
-  let missingIds = 0, recoveredIds = 0, writerRetries = 0, droppedFrames = 0;
+  const hasLog = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gap_log'").get();
+  const rows = hasLog ? db.prepare(`SELECT at_ms AS atMs, kind, missing_ids AS missingIds, details
+    FROM gap_log WHERE at_ms >= ? AND at_ms < ? ORDER BY at_ms, id`).all(o.from, o.to) : [];
+  const storedFrame = db.prepare('SELECT 1 FROM frames WHERE recv_at = ? AND frame_id = ? AND ts = ? LIMIT 1');
+  const counts = new Map();
   const incidents = [];
-  for (const r of rows) {
-    counts[r.kind] = (counts[r.kind] || 0) + 1;
-    missingIds += r.missingIds || 0;
+  const skipped = [];
+  const confirmed = new Set();
+  let missingIds = 0, recoveredIds = 0, droppedFrames = 0;
+  for (const [i, r] of rows.entries()) {
+    counts.set(r.kind, (counts.get(r.kind) ?? 0) + 1);
+    missingIds += r.missingIds;
     let details = {};
-    try { details = JSON.parse(r.details); } catch { /* keep {} */ }
-    // Recovery is: a missing range that later fell inside an advertised replay
-    // range. The diagnostic at the jump says replayed=false even when the
-    // device subsequently replays those ids, so sum the later replay rows
-    // against the missing ids instead of trusting that one flag.
-    const range = details.advertisedRange;
-    const jump = range && details.frameId != null && details.firstMissingId != null
-      ? Math.max(0, Math.min(range.to, details.frameId) - Math.max(range.from, details.firstMissingId) + 1) : 0;
-    if (jump) recoveredIds += jump;
-    if (r.kind === 'writer_retry') writerRetries++;
-    droppedFrames += Number(details.droppedFrames || 0);
-    incidents.push({ at: iso(r.atMs), kind: r.kind, missingIds: r.missingIds || 0,
-      replayed: !!details.replayed, afterReconnect: !!details.afterReconnect,
-      request: details.requestedAfter, advertised: range ?? null,
-      droppedFrames: Number(details.droppedFrames || 0) });
+    try { details = JSON.parse(r.details) ?? {}; } catch { /* keep {} */ }
+    const dropped = Number.isSafeInteger(details.droppedFrames) && details.droppedFrames > 0 ? details.droppedFrames : 0;
+    droppedFrames += dropped;
+    if (i >= rows.length - o.limit) {
+      incidents.push({ at: iso(r.atMs), kind: r.kind, missingIds: r.missingIds,
+        replayed: details.replayed === true, afterReconnect: details.afterReconnect === true,
+        request: details.requestedAfter ?? null, advertised: details.advertisedRange ?? null, droppedFrames: dropped });
+    }
+
+    // A reboot can reuse frame IDs, so only the current boot's skipped IDs are
+    // candidates for replay; a reconnect or stall keeps the same cursor.
+    if (r.kind === 'boot_change' || r.kind === 'receiver_stopped') {
+      skipped.length = 0;
+      confirmed.clear();
+      continue;
+    }
+    const { firstMissingId, lastMissingId, frameId, deviceTs } = details;
+    if (r.kind === 'missing_ids' && Number.isSafeInteger(firstMissingId) && Number.isSafeInteger(lastMissingId) &&
+        lastMissingId >= firstMissingId && lastMissingId - firstMissingId + 1 === r.missingIds) {
+      skipped.push([firstMissingId, lastMissingId]);
+    }
+    if (details.replayed === true && Number.isSafeInteger(frameId) && Number.isSafeInteger(deviceTs) && !confirmed.has(frameId) &&
+        skipped.some(([first, last]) => frameId >= first && frameId <= last) && storedFrame.get(r.atMs, frameId, deviceTs)) {
+      confirmed.add(frameId);
+      recoveredIds++;
+    }
   }
   const warnings = [];
-  if (!rows.length) warnings.push('no_incidents');
-  if ((counts.decode_error || 0) > 0) warnings.push('decode_errors');
+  if (!rows.length) warnings.push(hasLog ? 'no_incidents' : 'no_gap_log');
+  if (counts.has('decode_error')) warnings.push('decode_errors');
   if (droppedFrames > 0) warnings.push('frames_dropped');
   if (missingIds > recoveredIds) warnings.push('unrecovered_ids');
   return {
-    from: iso(o.from), to: iso(o.to), total: rows.length, counts,
+    from: iso(o.from), to: iso(o.to), total: rows.length, counts: Object.fromEntries(counts),
     missingIds, recoveredIds,
     recoveryPct: missingIds ? +(100 * recoveredIds / missingIds).toFixed(2) : null,
-    reconnects: counts.disconnect || 0, stalls: counts.stall || 0,
-    writerRetries, droppedFrames,
-    incidents: incidents.slice(-o.limit).reverse(),
-    level: !rows.length ? 'unknown' : missingIds > recoveredIds || droppedFrames ? 'warning' : 'ok',
+    reconnects: counts.get('disconnect') ?? 0, stalls: counts.get('stall') ?? 0,
+    writerRetries: counts.get('writer_retry') ?? 0, droppedFrames,
+    incidents: incidents.reverse(),
+    level: !rows.length ? 'unknown' : warnings.length ? 'warning' : 'ok',
     warnings,
   };
 }
 
 function restartImpact(db, o) {
+  const observedTo = Math.min(o.to, o.now + 1);
   const status = db.prepare(`SELECT ts, uptime_s AS uptimeS FROM status_log
-    WHERE ts >= ? AND ts < ? ORDER BY ts`).all(o.from, o.to);
+    WHERE ts >= ? AND ts < ? ORDER BY ts`).all(o.from, observedTo);
   const restarts = [];
   for (let i = 1; i < status.length; i++) {
     if (status[i].uptimeS == null || status[i - 1].uptimeS == null) continue;
@@ -1798,29 +1808,32 @@ function restartImpact(db, o) {
       restarts.push({ at: status[i].ts, fromS: status[i - 1].uptimeS, toS: status[i].uptimeS });
     }
   }
-  const frames = db.prepare(`SELECT recv_at FROM frames WHERE ${windowSql} AND ${valid} ORDER BY recv_at`)
-    .all(o.from, o.to).map(r => r.recv_at);
+  const firstFrame = db.prepare(`SELECT recv_at FROM frames WHERE ${windowSql} AND ${valid} ORDER BY recv_at LIMIT 1`);
   const mapped = restarts.map(r => {
-    const next = frames.find(t => t >= r.at);
+    const next = firstFrame.get(r.at, observedTo)?.recv_at;
     const gapMs = next == null ? null : next - r.at;
+    // The end is exclusive. A frame exactly at the deadline would still be on time.
+    const pending = next == null && observedTo <= r.at + o.graceMs;
     return {
       at: iso(r.at), fromS: r.fromS, toS: r.toS,
       nextFrameAt: next == null ? null : iso(next),
-      gapMs, dataLost: gapMs == null || gapMs > o.graceMs,
+      gapMs, pending, dataLost: !pending && (gapMs == null || gapMs > o.graceMs),
     };
   });
   const withGap = mapped.filter(r => r.dataLost);
+  const restartsPending = mapped.filter(r => r.pending).length;
   const warnings = [];
   if (!status.length) warnings.push('no_status');
   else if (!restarts.length) warnings.push('no_restarts');
   if (withGap.length) warnings.push('restart_lost_data');
+  if (restartsPending) warnings.push('restart_observation_pending');
   return {
     from: iso(o.from), to: iso(o.to), graceMs: o.graceMs,
     statusRows: status.length, restarts: mapped.length,
-    restartsWithDataLoss: withGap.length,
+    restartsWithDataLoss: withGap.length, restartsPending,
     longestGapMs: withGap.reduce((m, r) => r.gapMs == null ? m : Math.max(m, r.gapMs), 0) || null,
     restartList: mapped.slice().reverse().slice(0, o.limit),
-    level: !status.length ? 'unknown' : withGap.length ? 'warning' : 'ok', warnings,
+    level: withGap.length ? 'warning' : !status.length || restartsPending ? 'unknown' : 'ok', warnings,
   };
 }
 

@@ -1055,26 +1055,52 @@ async function testRecordingRecovery() {
     assert.equal(merged.segments, 1);
     assert.equal(merged.coveragePct, 100);
     assert.deepEqual(merged.warnings, []);
+    // A frame's estimated tail cannot cross the next segment or the range end.
+    const clipped = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+    try {
+      clipped.insertFrame({ receivedAt: start, ts: start, frameId: 0, x: [1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+      clipped.insertFrame({ receivedAt: start + 600, ts: start + 600, frameId: 1, x: [1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+      const tail = await clipped.runAnalysis('get_recording_segments', { from: start, to: start + 620, frameMs: 1000, maxGapMs: 500 });
+      assert.equal(tail.segments, 2);
+      assert.equal(tail.segmentList[0].durationMs, 600, 'the first segment stops where the second starts');
+      assert.equal(tail.segmentList[1].durationMs, 20, 'the last segment stops at the range end');
+      assert.equal(tail.coveragePct, 100);
+    } finally { clipped.close(); }
     const emptySeg = await store.runAnalysis('get_recording_segments', { from: start + 900000, to: start + 960000 });
     assert.equal(emptySeg.level, 'unknown');
     assert.equal(emptySeg.longest, null);
     assert.deepEqual(emptySeg.warnings, ['no_frames']);
 
-    // Recovery: one missing range a later replay range covers, one it does not.
+    // Recovery: an advertised replay range alone proves nothing. A skipped id
+    // counts only once a replayed frame for it actually landed in SQLite.
+    const landed = (id, recvAt, deviceTs) => store.insertFrame({ receivedAt: recvAt, ts: deviceTs, frameId: id,
+      x: [1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+    landed(204, start + 201000, start + 204000);
+    landed(205, start + 201500, start + 205000);
     store.writeBatch([
-      { gap: { kind: 'missing_ids', atMs: start + 1000, requestedAfter: 203,
-        advertisedRange: { from: 204, to: 205 }, previousFrameId: 203, frameId: 206,
-        firstMissingId: 204, lastMissingId: 205, missingIds: 2, replayed: false, afterReconnect: true } },
-      { gap: { kind: 'missing_ids', atMs: start + 50000, requestedAfter: null, advertisedRange: null,
-        previousFrameId: 99, frameId: 102, firstMissingId: 100, lastMissingId: 101, missingIds: 2 } },
-      { gap: { kind: 'disconnect', atMs: start + 90000, missingIds: 0, replayed: false } },
-      { gap: { kind: 'writer_retry', atMs: start + 95000, missingIds: 0, droppedFrames: 1 } },
+      { gap: { kind: 'missing_ids', atMs: start + 102000, requestedAfter: 99, advertisedRange: null,
+        previousFrameId: 99, frameId: 102, firstMissingId: 100, lastMissingId: 101, missingIds: 2,
+        replayed: false, afterReconnect: false, endpoint: 0, reconnects: 1, connectedAtMs: start + 1000,
+        deviceTs: start + 102000 } },
+      { gap: { kind: 'replay_frame', atMs: start + 102500, replayed: true, frameId: 100, deviceTs: start + 100000,
+        endpoint: 0, reconnects: 1, connectedAtMs: start + 1000 } },
+      { gap: { kind: 'disconnect', atMs: start + 150000, missingIds: 0, replayed: false } },
+      { gap: { kind: 'writer_retry', atMs: start + 160000, missingIds: 0, droppedFrames: 1 } },
+      { gap: { kind: 'missing_ids', atMs: start + 200000, requestedAfter: 203, advertisedRange: { from: 206, to: 207 },
+        previousFrameId: 203, frameId: 206, firstMissingId: 204, lastMissingId: 205, missingIds: 2,
+        replayed: false, afterReconnect: true, endpoint: 0, reconnects: 1, connectedAtMs: start + 1000,
+        deviceTs: start + 206000 } },
+      { gap: { kind: 'replay_frame', atMs: start + 201000, replayed: true, frameId: 204, deviceTs: start + 204000,
+        endpoint: 0, reconnects: 1, connectedAtMs: start + 1000 } },
+      { gap: { kind: 'replay_frame', atMs: start + 201500, replayed: true, frameId: 205, deviceTs: start + 205000,
+        endpoint: 0, reconnects: 1, connectedAtMs: start + 1000 } },
     ]);
-    const recovery = await store.runAnalysis('get_data_recovery', { from: start, to: start + 120000 });
-    assert.equal(recovery.total, 4);
+    const recovery = await store.runAnalysis('get_data_recovery', { from: start, to: start + 300000 });
+    assert.equal(recovery.total, 7);
     assert.equal(recovery.counts.missing_ids, 2);
+    assert.equal(recovery.counts.replay_frame, 3);
     assert.equal(recovery.missingIds, 4);
-    assert.equal(recovery.recoveredIds, 2, 'the advertised replay range covers 204-205');
+    assert.equal(recovery.recoveredIds, 2, 'only 204 and 205 landed after being skipped');
     assert.equal(recovery.recoveryPct, 50);
     assert.equal(recovery.reconnects, 1);
     assert.equal(recovery.writerRetries, 1);
@@ -1082,16 +1108,30 @@ async function testRecordingRecovery() {
     assert.equal(recovery.level, 'warning');
     assert.ok(recovery.warnings.includes('unrecovered_ids'));
     assert.ok(recovery.warnings.includes('frames_dropped'));
-    assert.equal(recovery.incidents[0].kind, 'writer_retry', 'newest incident first');
-    assert.equal(recovery.incidents[1].advertised, null);
-    const covered = await store.runAnalysis('get_data_recovery', { from: start, to: start + 10000 });
-    assert.equal(covered.recoveredIds, 2);
-    assert.equal(covered.recoveryPct, 100);
-    assert.equal(covered.level, 'ok');
+    assert.equal(recovery.incidents[0].kind, 'replay_frame', 'newest incident first');
+    assert.equal(recovery.incidents[0].advertised, null);
     const noIncidents = await store.runAnalysis('get_data_recovery', { from: start + 900000, to: start + 960000 });
     assert.equal(noIncidents.total, 0);
     assert.deepEqual(noIncidents.warnings, ['no_incidents']);
   } finally { store.close(); }
+
+  // A reboot can reuse frame IDs, so IDs skipped by the previous boot are not
+  // recovered by a replay after the change.
+  const boot = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  try {
+    boot.insertFrame({ receivedAt: start + 500, ts: start + 500, frameId: 6, x: [1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+    boot.writeBatch([
+      { gap: { kind: 'missing_ids', atMs: start + 400, previousFrameId: 5, frameId: 7,
+        firstMissingId: 6, lastMissingId: 6, missingIds: 1, replayed: false, deviceTs: start + 400 } },
+      { gap: { kind: 'boot_change', atMs: start + 450, missingIds: 0 } },
+      { gap: { kind: 'replay_frame', atMs: start + 500, replayed: true, frameId: 6, deviceTs: start + 500 } },
+    ]);
+    const reset = await boot.runAnalysis('get_data_recovery', { from: start, to: start + 10000 });
+    assert.equal(reset.missingIds, 1);
+    assert.equal(reset.recoveredIds, 0, 'a replay after boot_change cannot recover the old boot');
+    assert.equal(reset.recoveryPct, 0);
+    assert.ok(reset.warnings.includes('unrecovered_ids'));
+  } finally { boot.close(); }
 
   // Restart impact: status rows come from the minute-rounded writer, so seed
   // them at explicit timestamps with a second connection.
@@ -1133,6 +1173,33 @@ async function testRecordingRecovery() {
     assert.equal(noStatus.level, 'unknown');
     assert.deepEqual(noStatus.warnings, ['no_status']);
   } finally { seeded.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
+
+  // A restart whose grace period is still open at observation time is pending,
+  // not reported as lost data.
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-pending-'));
+  const file2 = path.join(dir2, 'pending.db');
+  const pending = openStoreSafe({ dbPath: file2, retentionDays: 0 });
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const raw = new DatabaseSync(file2);
+    try {
+      const st = raw.prepare('INSERT INTO status_log(ts, uptime_s) VALUES (?,?)');
+      st.run(start, 400);
+      st.run(start + 60000, 10);
+    } finally { raw.close(); }
+    const waiting = await pending.runAnalysis('get_restart_impact', { from: start, to: start + 90000, graceMs: 60000 });
+    assert.equal(waiting.restarts, 1);
+    assert.equal(waiting.restartsPending, 1);
+    assert.equal(waiting.restartsWithDataLoss, 0);
+    assert.equal(waiting.level, 'unknown', 'nothing can be concluded yet');
+    assert.ok(waiting.warnings.includes('restart_observation_pending'));
+    assert.equal(waiting.restartList[0].pending, true);
+    const expired = await pending.runAnalysis('get_restart_impact', { from: start, to: start + 130000, graceMs: 60000 });
+    assert.equal(expired.restartsPending, 0);
+    assert.equal(expired.restartsWithDataLoss, 1, 'no frame within the grace period after the deadline');
+    assert.equal(expired.level, 'warning');
+    assert.ok(expired.warnings.includes('restart_lost_data'));
+  } finally { pending.close(); fs.rmSync(dir2, { recursive: true, force: true, maxRetries: 5 }); }
 }
 
 if (!isMainThread) {

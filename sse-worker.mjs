@@ -43,7 +43,7 @@ function begin(url) {
 }
 
 function diagnostic(kind, atMs, extra = {}) {
-  return { kind, atMs, endpoint: activeIndex, reconnects: stream.reconnects,
+  return { kind, atMs, endpoint: activeIndex, reconnects: stream.reconnects, connectedAtMs: stream.connectedAt,
     requestedAfter: resume.requestedAfter, advertisedRange: resume.advertisedRange, ...extra };
 }
 
@@ -89,7 +89,7 @@ function accept(session, data, id, atMs) {
   const deviceIntervalMs = prev ? data.ts - prev.ts : null;
   const regressed = prev && (deviceIntervalMs <= 0 || (id != null && prev.id != null && id <= prev.id));
   const kind = missingIds ? 'missing_ids' : regressed ? 'sequence_anomaly' : id == null ? 'missing_id'
-    : receiveIntervalMs > 1.5 * FRAME_MS ? 'receive_gap' : null;
+    : receiveIntervalMs > 1.5 * FRAME_MS ? 'receive_gap' : replayed ? 'replay_frame' : null;
   const gap = kind && diagnostic(kind, atMs, {
     previousFrameId: prev?.id ?? null, cursorFrameId: last, frameId: id, missingIds,
     previousReceivedAt: prev?.atMs ?? null, previousDeviceTs: prev?.ts ?? null, deviceTs: data.ts,

@@ -48,7 +48,7 @@ export const gapTool = {
     to: { type: ['integer', 'string'], description: 'Exclusive ISO time or epoch milliseconds.' },
     source: { type: 'string', enum: ['memory', 'sqlite'] },
     kind: { type: 'string', enum: ['missing_ids', 'missing_id', 'duplicate', 'sequence_anomaly', 'receive_gap', 'boot_change',
-      'decode_error', 'stall', 'disconnect', 'receiver_stopped', 'writer_retry', 'writer_overflow', 'writer_stopped'] },
+      'replay_frame', 'decode_error', 'stall', 'disconnect', 'receiver_stopped', 'writer_retry', 'writer_overflow', 'writer_stopped'] },
     limit: { type: 'integer', minimum: 1, maximum: 200 },
     offset: { type: 'integer', minimum: 0 },
   } },
