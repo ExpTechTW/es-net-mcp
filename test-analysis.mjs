@@ -15,7 +15,8 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_waveform_summary', 'get_polarization', 'compare_periods', 'get_adaptive_threshold',
   'get_signal_quality', 'get_noise_hourly_profile', 'get_signal_quality_timeline', 'get_spectral_trend',
   'get_noise_spectrum_pdf', 'get_data_presence_map', 'get_event_similarity',
-  'get_latency_profile', 'get_alert_load_forecast', 'get_event_trend', 'get_daily_report'];
+  'get_latency_profile', 'get_alert_load_forecast', 'get_event_trend',
+  'get_recording_segments', 'get_data_recovery', 'get_restart_impact', 'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
 const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
@@ -61,7 +62,7 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 61);
+    assert.equal(new Set(tools).size, 64);
     assert.ok(tools.includes('get_gap_diagnostics'));
     assert.ok(tools.includes('get_performance_diagnostics'));
     const diagnostics = (await tool('get_gap_diagnostics')).structuredContent;
@@ -1036,6 +1037,104 @@ async function testOpsTrends() {
   } finally { empty.close(); }
 }
 
+async function testRecordingRecovery() {
+  // Segments: 10 s of frames, a 5 s hole, then 5 s more.
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  try {
+    for (let i = 0; i < 20; i++) store.insertFrame(frame(i, 1));
+    for (let i = 30; i < 40; i++) store.insertFrame(frame(i, 1));
+    const split = await store.runAnalysis('get_recording_segments', { from: start, to: start + 20000, maxGapMs: 1500 });
+    assert.equal(split.segments, 2);
+    assert.equal(split.frames, 30);
+    assert.equal(split.longest.durationMs, 10000);
+    assert.equal(split.coveragePct, 75);
+    assert.equal(split.level, 'warning');
+    assert.deepEqual(split.warnings, ['recording_interrupted']);
+    assert.equal(split.segmentList[0].frames, 20, 'the longest segment comes first');
+    const merged = await store.runAnalysis('get_recording_segments', { from: start, to: start + 20000, maxGapMs: 6000 });
+    assert.equal(merged.segments, 1);
+    assert.equal(merged.coveragePct, 100);
+    assert.deepEqual(merged.warnings, []);
+    const emptySeg = await store.runAnalysis('get_recording_segments', { from: start + 900000, to: start + 960000 });
+    assert.equal(emptySeg.level, 'unknown');
+    assert.equal(emptySeg.longest, null);
+    assert.deepEqual(emptySeg.warnings, ['no_frames']);
+
+    // Recovery: one missing range a later replay range covers, one it does not.
+    store.writeBatch([
+      { gap: { kind: 'missing_ids', atMs: start + 1000, requestedAfter: 203,
+        advertisedRange: { from: 204, to: 205 }, previousFrameId: 203, frameId: 206,
+        firstMissingId: 204, lastMissingId: 205, missingIds: 2, replayed: false, afterReconnect: true } },
+      { gap: { kind: 'missing_ids', atMs: start + 50000, requestedAfter: null, advertisedRange: null,
+        previousFrameId: 99, frameId: 102, firstMissingId: 100, lastMissingId: 101, missingIds: 2 } },
+      { gap: { kind: 'disconnect', atMs: start + 90000, missingIds: 0, replayed: false } },
+      { gap: { kind: 'writer_retry', atMs: start + 95000, missingIds: 0, droppedFrames: 1 } },
+    ]);
+    const recovery = await store.runAnalysis('get_data_recovery', { from: start, to: start + 120000 });
+    assert.equal(recovery.total, 4);
+    assert.equal(recovery.counts.missing_ids, 2);
+    assert.equal(recovery.missingIds, 4);
+    assert.equal(recovery.recoveredIds, 2, 'the advertised replay range covers 204-205');
+    assert.equal(recovery.recoveryPct, 50);
+    assert.equal(recovery.reconnects, 1);
+    assert.equal(recovery.writerRetries, 1);
+    assert.equal(recovery.droppedFrames, 1);
+    assert.equal(recovery.level, 'warning');
+    assert.ok(recovery.warnings.includes('unrecovered_ids'));
+    assert.ok(recovery.warnings.includes('frames_dropped'));
+    assert.equal(recovery.incidents[0].kind, 'writer_retry', 'newest incident first');
+    assert.equal(recovery.incidents[1].advertised, null);
+    const covered = await store.runAnalysis('get_data_recovery', { from: start, to: start + 10000 });
+    assert.equal(covered.recoveredIds, 2);
+    assert.equal(covered.recoveryPct, 100);
+    assert.equal(covered.level, 'ok');
+    const noIncidents = await store.runAnalysis('get_data_recovery', { from: start + 900000, to: start + 960000 });
+    assert.equal(noIncidents.total, 0);
+    assert.deepEqual(noIncidents.warnings, ['no_incidents']);
+  } finally { store.close(); }
+
+  // Restart impact: status rows come from the minute-rounded writer, so seed
+  // them at explicit timestamps with a second connection.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-restart-'));
+  const file = path.join(dir, 'restart.db');
+  const seeded = openStoreSafe({ dbPath: file, retentionDays: 0 });
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const raw = new DatabaseSync(file);
+    try {
+      const status = raw.prepare('INSERT INTO status_log(ts, uptime_s, heap_free) VALUES (?,?,?)');
+      for (let m = 0; m < 30; m++) {
+        // Uptime climbs, then drops at minute 10 and minute 20: two restarts.
+        const uptimeS = m < 10 ? 100 + m * 60 : m < 20 ? 10 + (m - 10) * 60 : 200 + (m - 20) * 60;
+        status.run(start + m * 60000, uptimeS, 1000);
+      }
+    } finally { raw.close(); }
+    for (let i = 0; i < 60; i++) {
+      if (i >= 20 && i < 26) continue; // six 30 s frames missing after the first restart
+      if (i >= 40 && i < 42) continue; // one minute missing after the second restart, inside the grace
+      const at = start + i * 30000;
+      seeded.insertFrame({ receivedAt: at, ts: at, frameId: i, x: [1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+    }
+    const impact = await seeded.runAnalysis('get_restart_impact', { from: start, to: start + 30 * 60000, graceMs: 60000 });
+    assert.equal(impact.statusRows, 30);
+    assert.equal(impact.restarts, 2);
+    assert.equal(impact.restartsWithDataLoss, 1, 'only the restart before the 3 minute hole lost data');
+    assert.equal(impact.longestGapMs, 180000);
+    assert.equal(impact.level, 'warning');
+    assert.deepEqual(impact.warnings, ['restart_lost_data']);
+    assert.equal(impact.restartList[0].fromS, 550, 'newest restart first');
+    assert.equal(impact.restartList[0].toS, 200);
+    assert.equal(impact.restartList[1].gapMs, 180000);
+    const strict = await seeded.runAnalysis('get_restart_impact', { from: start, to: start + 30 * 60000, graceMs: 0 });
+    assert.equal(strict.restartsWithDataLoss, 2, 'with no grace every restart is followed by a gap');
+    const limited = await seeded.runAnalysis('get_restart_impact', { from: start, to: start + 30 * 60000, limit: 1 });
+    assert.equal(limited.restartList.length, 1);
+    const noStatus = await seeded.runAnalysis('get_restart_impact', { from: start + 40 * 60000, to: start + 50 * 60000 });
+    assert.equal(noStatus.level, 'unknown');
+    assert.deepEqual(noStatus.warnings, ['no_status']);
+  } finally { seeded.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
+}
+
 if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
   // The receiver has its own fetch. Keep it on a silent local fixture.
@@ -1105,6 +1204,14 @@ if (!isMainThread) {
   assert.throws(() => analysisOptions('get_alert_load_forecast', { cooldownMs: -1 }), /Invalid/);
   assert.equal(analysisOptions('get_event_trend', {}).interval, 'day');
   assert.throws(() => analysisOptions('get_event_trend', { interval: 'hour' }), /Invalid/);
+  assert.equal(analysisOptions('get_recording_segments', {}).maxGapMs, 1500);
+  assert.equal(analysisOptions('get_recording_segments', {}).limit, 20);
+  assert.throws(() => analysisOptions('get_recording_segments', { maxGapMs: 100 }), /Invalid/);
+  assert.equal(analysisOptions('get_data_recovery', {}).limit, 20);
+  assert.throws(() => analysisOptions('get_data_recovery', { limit: 0 }), /Invalid/);
+  assert.equal(analysisOptions('get_restart_impact', {}).graceMs, 60000);
+  assert.equal(analysisOptions('get_restart_impact', {}).limit, 20);
+  assert.throws(() => analysisOptions('get_restart_impact', { graceMs: -1 }), /Invalid/);
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
@@ -1122,6 +1229,7 @@ if (!isMainThread) {
       await testLongTermTrends();
       await testNoisePdfPresenceAndSimilarity();
       await testOpsTrends();
+      await testRecordingRecovery();
       testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');

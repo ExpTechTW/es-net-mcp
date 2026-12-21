@@ -283,11 +283,14 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_latency_profile` | 逐段的裝置時鐘偏移與傳輸延遲：每段 mean／p50／p95／max，以及整段偏移每天漂移多少毫秒 |
 | `get_alert_load_forecast` | 套用門檻與冷卻後的警報量：觸發幀數、實際警報、被冷卻抑制的次數與逐日明細 |
 | `get_event_trend` | 已存事件隨時間的發生率：按當地日或週分組的筆數、峰值 PGA、平均持續時間與平均觸發幀數 |
+| `get_recording_segments` | 連續錄製區段：依允許的最大間隔把有效幀切成一段段，附最長一段、各段幀數與樣本數，以及區間被覆蓋的百分比 |
+| `get_data_recovery` | 彙整 `gap_log`：缺號、重連、停滯、解碼失敗與寫入重試的次數，缺號中有多少後來被重播補回 |
+| `get_restart_impact` | 由狀態歷史的運行秒數下降找出裝置重啟，對照重啟後下一幀的間隔，指出哪些重啟真的造成資料缺口 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-以上 30 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+以上 33 個工具均可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
 
@@ -328,6 +331,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 | 哪個頻帶平常就吵、哪個偶爾才吵 | `get_noise_spectrum_pdf` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","windows":48}` |
 | 昨天哪幾個時段真的沒有資料 | `get_data_presence_map` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":96}` |
 | 已存的事件裡有哪幾筆長得很像 | `get_event_similarity` | `{"limit":20,"minSimilarity":0.85}` |
+| 這一天錄製被中斷過幾次、最長一段多久 | `get_recording_segments` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00"}` |
+| 上次補回的缺號補回了多少 | `get_data_recovery` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00"}` |
+| 裝置重啟後有沒有真的掉資料 | `get_restart_impact` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00"}` |
 | 裝置時鐘是不是一天比一天慢 | `get_latency_profile` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":24}` |
 | 這個門檻加 30 秒冷卻一天會叫幾次 | `get_alert_load_forecast` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","threshold":8,"cooldownMs":30000}` |
 | 這週事件是不是變多了 | `get_event_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","interval":"day"}` |
@@ -471,7 +477,13 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 
 `get_event_trend` 讀 `events` 表，按 `interval`（`day` 或 `week`，邊界依 `utcOffsetMinutes` 預設 480）分組，每組給事件數、峰值 PGA、平均持續時間與平均觸發幀數，另附 `total`、`eventsPerDay` 與 `busiest`（事件最多的那一組）。它看的是「已存事件」的發生率，不是所有振動：只有被 `save_alert` 或 `set_alert_rule` 自動捕捉存下來的候選才會計入。事件表不存在或區間內沒有事件時回傳空結果與 `no_events_table`／`no_events`，少於三筆時回報 `few_events`。
 
-## 本地微型資料庫（SQLite）
+**錄製連續性與恢復**
+
+`get_recording_segments` 只採有效幀（離線、錯誤、空幀與無 PGA 的列不算），依接收時間排序後，兩幀相隔超過 `maxGapMs`（預設 1,500 ms，也就是約三個幀距）就切段。每段給 `from`／`to`／`durationMs`／`frames`／`samples`／`maxPga`，`segmentList` 依持續時間由長到短列出前 `limit` 段，`longest` 是最長的一段，`coveragePct` 是所有區段時長合計佔整個查詢範圍的百分比（不做幀距補償）。只有一段時 `level` 為 `ok`；出現多段時為 `warning` 並回報 `recording_interrupted`，完全沒有有效幀時為 `unknown` 與 `no_frames`。把 `maxGapMs` 調大可以把短暫掉幀合併成同一段，適合用來回答「整段到底斷過幾次」；`coveragePct` 不考慮查詢範圍外是否本來就沒有資料。
+
+`get_data_recovery` 彙整 `gap_log` 的缺口診斷（見 `get_gap_diagnostics` 的即時與歷史來源）：`counts` 依 `kind` 計數，`missingIds` 是所有缺號紀錄的總和，`recoveredIds` 則是缺號中後來落在裝置回報的 `: replay` 範圍（`details.advertisedRange` 與 `firstMissingId`／`frameId` 重疊的區間）內的數量，`recoveryPct` 為其占比。`reconnects`（`disconnect`）、`stalls`（`stall`）、`writerRetries` 與 `droppedFrames`（寫入重試期間掉落的幀）分別統計。`incidents` 列出最近 `limit` 筆原始事件，最新在前。缺號沒有全部補回時回報 `unrecovered_ids`，有解碼失敗或掉幀時回報 `decode_errors`／`frames_dropped`，`gap_log` 不存在或區間內沒有任何事件時回傳空結果與 `no_gap_log`／`no_incidents`。**已補回只代表裝置後來重播覆蓋了那些幀號，不代表內容一定等於原本遺漏的那一幀。**
+
+`get_restart_impact` 掃 `status_log` 的 `uptimeS`，相鄰兩列若後者較小就記為一次裝置重啟；每次重啟再去找該時間點之後的第一個有效幀，間隔（`gapMs`）超過 `graceMs`（預設 60,000 ms）或之後根本沒有有效幀時，`dataLost` 為 `true`。`restartsWithDataLoss` 是有掉資料的重啟次數，`longestGapMs` 是其中最大缺口，`restartList` 依 `limit` 由新到舊列出每次重啟的 `at`／`fromS`／`toS`／`nextFrameAt`／`gapMs`／`dataLost`。`graceMs` 設 0 會把任何一分一秒的間隔都算成掉資料，`graceMs` 調大則只抓真正長時間停擺的重啟。這裡的「缺口」是相對裝置回報的運行秒數而言；若裝置只間歇送出狀態列、實際資料仍一直進來，`gapMs` 會偏小而 `dataLost` 自然為 `false`。沒有狀態列時回 `no_status`，有狀態列但找不到運行秒數下降時回 `no_restarts` 且 `level` 為 `ok`。
 
 每一幀 DATA 在 SQLite 存一列，STATUS 按接收當下的分鐘存一列。主執行緒收到解碼結果就更新 RAM、串流訂閱和 PGA 告警。SQLite 的波形打包、批次交易和保留期清理在獨立執行緒執行。即使 SQLite 在等待寫鎖，`get_sample_window`、`get_latest_samples` 和 `get_connection_status` 仍可使用。啟動後 RAM 從空白開始，預設保留 30 分鐘，最多 3,600 幀，密集補送或自訂較小的 `--history-cap` 會縮短可用時間。
 
