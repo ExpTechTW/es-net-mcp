@@ -404,7 +404,12 @@ async function suite() {
     let last = 10000, timer;
     const push = () => send({ type: 'push', frameId: ++last, ts: base + last * 500, amp: 0.2 });
     try {
-      const beforeLock = await waitConnected(rpc);
+      // The preceding export leaves the fixture idle, possibly near its stall
+      // timeout. Confirm a fresh frame before measuring stalls under the lock.
+      const warm = ++last;
+      send({ type: 'push', frameId: warm, ts: base + warm * 500, amp: 0.2 });
+      const beforeLock = await waitStatus(rpc,
+        s => s.connected && s.resume.lastFrameId === warm, 'pre-lock frame never arrived');
       lock.exec('BEGIN IMMEDIATE');
       push();
       timer = setInterval(push, 120);
