@@ -274,6 +274,14 @@ try {
   const { eventId } = event;
   const similar = await candidates.runAnalysis('get_event_similarity', { from: scan.from, to: scan.to });
   assert.equal(similar.events[0].peakAt, peak, 'preserve the ISO timestamp saved by save_events');
+  const filtered = candidates.listEvents({ fromMs: scan.from, toMs: scan.to, minPga: 15 });
+  assert.equal(filtered.total, 1, 'list_events filters by start window and peak PGA');
+  assert.equal(filtered.events[0].eventId, eventId);
+  assert.deepEqual(filtered.filters, { from: new Date(scan.from).toISOString(), to: new Date(scan.to).toISOString(), minPga: 15 });
+  assert.equal(candidates.listEvents({ fromMs: scan.to }).total, 0, 'from is inclusive, so an event starting before it is excluded');
+  assert.equal(candidates.listEvents({ toMs: scan.from }).total, 0, 'to is exclusive, so an event starting at it is excluded');
+  assert.equal(candidates.listEvents({ minPga: 16 }).total, 0);
+  assert.throws(() => callEventTool('list_events', candidates, { from: scan.to, to: scan.from }), /from must precede to/);
   const clip = callEventTool('replay_event', candidates, { eventId, includeWaveform: true });
   assert.deepEqual(clip.frames.map(f => f.id), [1, 2, 3]);
   assert.deepEqual(clip.frames.map(f => f.frameId), [0, 1, null]);

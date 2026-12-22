@@ -394,9 +394,6 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
     const stEventIdentity = db.prepare('SELECT * FROM events WHERE first_row_id = ? AND last_row_id = ? AND detector = ?');
     const stEventById = db.prepare('SELECT * FROM events WHERE id = ?');
-    const stEventCount = db.prepare('SELECT COUNT(*) AS c FROM events');
-    const stEventPageDesc = db.prepare('SELECT * FROM events ORDER BY start_at DESC, id DESC LIMIT ? OFFSET ?');
-    const stEventPageAsc = db.prepare('SELECT * FROM events ORDER BY start_at ASC, id ASC LIMIT ? OFFSET ?');
     const stEventReplay = db.prepare(`SELECT ${summaryColumns} FROM frames
       WHERE ${eventFrameWhere} ORDER BY recv_at, id LIMIT ? OFFSET ?`);
     const stEventReplayWave = db.prepare(`SELECT ${summaryColumns},wav FROM frames
@@ -700,17 +697,29 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       return { saved, existing, events };
     };
 
-    const listEvents = ({ limit = 50, offset = 0, order = 'desc' } = {}) => {
+    const listEvents = ({ limit = 50, offset = 0, order = 'desc', fromMs = null, toMs = null, minPga = null } = {}) => {
       flush();
       const lim = Math.min(Math.max(Number(limit) || 50, 1), 500);
       const off = Math.max(Number(offset) || 0, 0);
       const asc = String(order).toLowerCase() === 'asc';
-      const rows = (asc ? stEventPageAsc : stEventPageDesc).all(lim + 1, off);
+      const conditions = [], params = [];
+      if (fromMs != null) { conditions.push('start_at >= ?'); params.push(Number(fromMs)); }
+      if (toMs != null) { conditions.push('start_at < ?'); params.push(Number(toMs)); }
+      if (minPga != null) { conditions.push('max_pga >= ?'); params.push(Number(minPga)); }
+      const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+      const total = Number(db.prepare(`SELECT COUNT(*) AS c FROM events ${where}`).get(...params).c || 0);
+      const rows = db.prepare(`SELECT * FROM events ${where} ORDER BY start_at ${asc ? 'ASC' : 'DESC'}, id ${asc ? 'ASC' : 'DESC'} LIMIT ? OFFSET ?`)
+        .all(...params, lim + 1, off);
       const hasMore = rows.length > lim;
       const page = hasMore ? rows.slice(0, lim) : rows;
       return {
         count: page.length, limit: lim, offset: off, order: asc ? 'asc' : 'desc',
-        total: Number(stEventCount.get().c || 0),
+        total,
+        filters: {
+          from: fromMs == null ? null : new Date(Number(fromMs)).toISOString(),
+          to: toMs == null ? null : new Date(Number(toMs)).toISOString(),
+          minPga: minPga == null ? null : Number(minPga),
+        },
         hasMore, nextOffset: hasMore ? off + lim : null,
         events: page.map(mapEventRow),
       };

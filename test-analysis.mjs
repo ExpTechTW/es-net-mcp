@@ -143,6 +143,15 @@ async function exerciseServer(file) {
       const listed = (await tool('list_events', {})).structuredContent;
       assert.equal(listed.count, 2);
       assert.equal(listed.hasMore, false);
+      const strong = (await tool('list_events', { minPga: 15 })).structuredContent;
+      assert.equal(strong.total, 1, 'minPga keeps only the strongest candidate');
+      assert.equal(strong.events[0].maxPga, 20);
+      assert.deepEqual(strong.filters, { from: null, to: null, minPga: 15 });
+      const future = (await tool('list_events', { from: start + 30 * 86400000 })).structuredContent;
+      assert.equal(future.total, 0);
+      assert.equal(future.count, 0);
+      const badRange = await tool('list_events', { from: start + 60000, to: start });
+      assert.equal(badRange.isError, true, 'a reversed event window is rejected');
       // Candidates are saved strongest first, so event 1 is the lone 20 and
       // event 2 is the merged 8+10 pair; replay the pair to see more than one row.
       const merged = listed.events.find(e => e.triggeredFrames === 2);

@@ -258,7 +258,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_noise_baseline` | 估計背景 PGA 與三軸合成 RMS 的分布，可用 `maxPga` 排除大幅振動 |
 | `detect_events` | 以 PGA 或 STA/LTA 找出振動候選事件，依峰值排序並合併鄰近觸發幀 |
 | `save_events` | 用 `detect_events` 的參數掃描一次並把候選存進 SQLite；同一組偵測設定重跑不會重複存（`save:false` 只試算）。存下的事件有 id，重啟後仍在 |
-| `list_events` | 列出已存事件，預設依開始時間新到舊；`limit` 最多 500，另有 `offset`、`hasMore`、`nextOffset` |
+| `list_events` | 列出已存事件，預設依開始時間新到舊。可依事件開始時間 `from`（含）／`to`（不含）與 `minPga` 篩選；`limit` 最多 500，另有 `offset`、`hasMore`、`nextOffset` |
 | `get_event` | 查看已存事件的偵測設定、起訖時間、最後觸發時間、峰值時間、幀列範圍與觸發幀數 |
 | `replay_event` | 回放首末觸發列之間且接收時間在事件內的幀，可帶波形。部分或全部幀已過保留期時回報 `partial` 或 `missing` |
 | `export_event` | 把單一事件寫成檔案：**miniSEED**（三軸波形，給 ObsPy／SeisComP）、CSV 或 JSONL；用的是事件的幀列範圍，所以內容與 `replay_event` 一致 |
@@ -298,7 +298,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 
 38 個歷史分析工具中，多數可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
-SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列號。以相同參數重掃同一時段會沿用既有事件，改用不同門檻則會另存一筆。`replay_event`、`export_event` 與 `get_event_similarity` 只讀取列號在 `first_row_id` 到 `last_row_id` 之間、且接收時間落在 `[start, end)` 的幀。這樣能區分同一毫秒的多筆資料，也能排除清空後重用列號、時間在事件外的新幀。保留期清掉舊幀後事件仍在，回放會標示 `historyStatus` 為 `partial` 或 `missing`，並附 `retainedFrames` 和 `expectedFrames`。
+SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列號。以相同參數重掃同一時段會沿用既有事件，改用不同門檻則會另存一筆。`list_events` 可用 `from`（含）、`to`（不含）依事件開始時間篩選，也可用 `minPga` 只列峰值達門檻的候選；回傳的 `total` 與 `filters` 都反映套用後的條件。`replay_event`、`export_event` 與 `get_event_similarity` 只讀取列號在 `first_row_id` 到 `last_row_id` 之間、且接收時間落在 `[start, end)` 的幀。這樣能區分同一毫秒的多筆資料，也能排除清空後重用列號、時間在事件外的新幀。保留期清掉舊幀後事件仍在，回放會標示 `historyStatus` 為 `partial` 或 `missing`，並附 `retainedFrames` 和 `expectedFrames`。
 
 回放與 JSONL 的 `id` 是 SQLite 列號，`frameId` 是裝置幀號。自 1.22.1 起，事件 CSV 的 `frameId` 也使用裝置幀號。幀號 `0` 會保留，裝置未提供幀號時 CSV 留空，回放與 JSONL 則為 `null`。miniSEED 的 `channels` 回傳值包含檔頭中的位置碼，例如 `ES.ESNET.00.SNZ`。
 
@@ -320,7 +320,7 @@ SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列
 | 這顆硬碟還能錄多久 | `get_storage_forecast` | `{"days":7,"horizonDays":180}` |
 | 這週裝置與資料的可用率 | `get_sensor_uptime_analysis` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00"}` |
 | 把某段時間的振動候選存下來 | `save_events` | `{"from":"2026-01-01T03:00:00+08:00","to":"2026-01-01T04:00:00+08:00","threshold":8}` |
-| 已存事件的清單 | `list_events` | `{"limit":20}` |
+| 已存事件的清單 | `list_events` | `{"limit":20,"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","minPga":8}` |
 | 回放某個事件的波形 | `replay_event` | `{"eventId":3,"includeWaveform":true,"limit":40}` |
 | 把某個事件存成檔案給別人 | `export_event` | `{"eventId":3,"format":"mseed","path":"G:/tmp/es-3.mseed"}` |
 | 清掉 30 天前的事件紀錄 | `prune_events` | `{"keepDays":30}` |

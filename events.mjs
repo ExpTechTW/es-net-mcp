@@ -40,6 +40,9 @@ export const EVENT_TOOLS = [
     limit: pageLimit(50, 500, 'Events per page.'),
     offset,
     order: { type: 'string', enum: ['asc', 'desc'], default: 'desc', description: 'Order by event start time.' },
+    from: { type: ['string', 'integer'], description: 'Inclusive event start: ISO with zone or epoch ms. Omit for no lower bound.' },
+    to: { type: ['string', 'integer'], description: 'Exclusive event start: ISO with zone or epoch ms. Omit for no upper bound.' },
+    minPga: { type: 'number', exclusiveMinimum: 0, description: 'Only candidates whose peak PGA is at least this value.' },
   }),
   tool('get_event', 'Get one saved vibration candidate with the detector settings that produced it.', { eventId }, ['eventId']),
   tool('replay_event', 'Read the frames of one saved candidate from the first trigger through the last, in receive order.', {
@@ -104,7 +107,22 @@ export async function saveEvents(store, args = {}) {
 }
 
 export function listEvents(store, args = {}) {
-  return store.listEvents(args);
+  const timeMs = (value, label) => {
+    if (value === undefined) return null;
+    const ms = typeof value === 'string' && /^\d+$/.test(value) ? Number(value)
+      : typeof value === 'number' ? value : Date.parse(value);
+    if (!Number.isFinite(new Date(ms).getTime())) throw new Error(`${label} must be an ISO timestamp or epoch ms`);
+    return ms;
+  };
+  const fromMs = timeMs(args.from, 'from');
+  const toMs = timeMs(args.to, 'to');
+  if (fromMs != null && toMs != null && fromMs >= toMs) throw new Error('from must precede to');
+  let minPga = null;
+  if (args.minPga !== undefined) {
+    minPga = Number(args.minPga);
+    if (!Number.isFinite(minPga) || minPga < 0) throw new Error('minPga must be a non-negative number');
+  }
+  return store.listEvents({ limit: args.limit, offset: args.offset, order: args.order, fromMs, toMs, minPga });
 }
 
 export function getEvent(store, args = {}) {
