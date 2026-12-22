@@ -313,8 +313,8 @@ async function suite() {
       attempt++;
       for (let i = 0; i < 3; i++) send({ type: 'push', ts: base + 12000 + attempt * 10000 + i * 500, frameId: 301 + attempt * 10 + i, amp: 20 });
       const s = await callTool(rpc, 'get_alert_status');
-      return s.counts.raised >= 1 ? s : null;
-    }, 'alert never fired');
+      return s.counts.raised >= 1 && s.counts.suppressed >= 1 ? s : null;
+    }, 'alert burst did not raise and suppress frames');
     assert.equal(status.counts.raised, 1, 'three loud frames inside one cooldown raise a single alert');
     assert.ok(status.counts.suppressed >= 1, 'the rest of the burst is suppressed by the cooldown');
     assert.equal(status.counts.notified, 1);
