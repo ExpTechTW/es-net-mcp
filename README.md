@@ -259,8 +259,8 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `detect_events` | 以 PGA 或 STA/LTA 找出振動候選事件，依峰值排序並合併鄰近觸發幀 |
 | `save_events` | 用 `detect_events` 的參數掃描一次並把候選存進 SQLite；同一組偵測設定重跑不會重複存（`save:false` 只試算）。存下的事件有 id，重啟後仍在 |
 | `list_events` | 列出已存事件，預設依開始時間新到舊；`limit` 最多 500，另有 `offset`、`hasMore`、`nextOffset` |
-| `get_event` | 取單一已存事件：偵測設定、起訖時間、涵蓋的幀列範圍、觸發幀數與峰值 |
-| `replay_event` | 依事件回放當初觸發的幀（由首列到末列），可帶波形；資料被保留期清掉時回報 `historyStatus` 為 `partial`／`missing` |
+| `get_event` | 查看已存事件的偵測設定、起訖時間、最後觸發時間、峰值時間、幀列範圍與觸發幀數 |
+| `replay_event` | 回放首末觸發列之間且接收時間在事件內的幀，可帶波形。部分或全部幀已過保留期時回報 `partial` 或 `missing` |
 | `export_event` | 把單一事件寫成檔案：**miniSEED**（三軸波形，給 ObsPy／SeisComP）、CSV 或 JSONL；用的是事件的幀列範圍，所以內容與 `replay_event` 一致 |
 | `prune_events` | 刪除已存事件：`before`／`keepDays` 依時間，或 `eventIds` 指定；只刪事件紀錄，不動幀 |
 | `set_alert_rule` | 設定即時 PGA 警報規則：`threshold`、`cooldownMs`（預設 30000）、可選 `webhookUrl`；`capture:true` 會把觸發前後的視窗自動存成事件（`capturePreMs` 預設 10000、`capturePostMs` 預設 20000）；`enabled:false` 保留規則但停用，`clear:true` 移除規則 |
@@ -298,7 +298,9 @@ oled_sleep=1&buzz1=2&buzz2=4
 
 38 個歷史分析工具中，多數可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
-已存的振動候選在同一個 SQLite 檔的 `events` 表：一列記一組偵測設定（`detector`）與它命中的幀列範圍（`first_row_id`／`last_row_id`）。回放以列範圍為準而不是時間窗，因為同一毫秒可能有多幀，用時間切會隨資料變動而位移。同一組設定重掃是冪等的；同一段資料用不同閾值再掃會存成另一筆，讓兩種判讀都能指名。保留期清掉舊幀後事件仍在，`replay_event` 會把 `historyStatus` 標成 `partial` 或 `missing`，並附 `retainedFrames`／`expectedFrames`。
+SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列號。以相同參數重掃同一時段會沿用既有事件，改用不同門檻則會另存一筆。`replay_event`、`export_event` 與 `get_event_similarity` 只讀取列號在 `first_row_id` 到 `last_row_id` 之間、且接收時間落在 `[start, end)` 的幀。這樣能區分同一毫秒的多筆資料，也能排除清空後重用列號、時間在事件外的新幀。保留期清掉舊幀後事件仍在，回放會標示 `historyStatus` 為 `partial` 或 `missing`，並附 `retainedFrames` 和 `expectedFrames`。
+
+回放與 JSONL 的 `id` 是 SQLite 列號，`frameId` 是裝置幀號。自 1.22.1 起，事件 CSV 的 `frameId` 也使用裝置幀號。幀號 `0` 會保留，裝置未提供幀號時 CSV 留空，回放與 JSONL 則為 `null`。miniSEED 的 `channels` 回傳值包含檔頭中的位置碼，例如 `ES.ESNET.00.SNZ`。
 
 `export_event` 用同一個列範圍把事件寫成檔案：`mseed`（預設，4096-byte records、預設 50 Hz，可直接進 ObsPy／SeisComP）、`csv`（每幀一列摘要）或 `jsonl`（`includeWaveform: true` 時帶原始波形，否則只有摘要）。未指定 `path` 時寫到系統暫存目錄的 `es-net-event-<id>-<毫秒時間戳>.<格式>`，開檔用獨佔模式，所以既有檔案不會被覆蓋。事件被保留期清掉一部分時，匯出仍會成功，並在 `historyStatus` 標示實際匯出的完整度；幀若已被清光，會回報 `rows: 0`、`empty: true`、`path: null`，也不留下 0 位元組的空檔（空檔會被 ObsPy 之類的工具當成有效錄製）。`prune_events` 只刪事件紀錄（`before`／`keepDays`／`eventIds`），幀與狀態列不受影響，刪除前不會自動備份。
 
@@ -417,7 +419,9 @@ c.get_waveforms("ES", "686D0", "00", "SNZ",  # dataselect：miniSEED 波形
 
 `get_event_detail` 與 `get_event_comparison` 一次最多分析 10 分鐘波形，期間以 `from` 起算，`truncatedByCap` 標示實際分析的長度是否小於請求值。兩者共用固定頻段 `0.1–1`、`1–5`、`5–10`、`10–25` Hz，讓不同視窗的能量占比可直接相比；主頻位於邊界時，Hann 窗的洩漏會把峰值分到相鄰兩段。取樣率由樣本數除以時間跨度推得，掉幀嚴重時頻率軸會偏移。
 
-觸發幀中間的安靜時間不超過 `mergeGapMs`（預設 2,000）時可合併。`minFrames` 預設 1。事件結束時間估為最後觸發幀的接收時間加 `frameMs`，不超出查詢範圍。`count` 是符合條件的總數，`events` 只列最強的 `limit` 筆（預設 20，最多 500）。`detect_events` 每次查詢即時計算，不會自己保存或通知；要留下可指名的紀錄用 `save_events`。**單站振動可能來自碰撞或施工，無法單憑觸發結果確認地震。**
+觸發幀中間的安靜時間不超過 `mergeGapMs`（預設 2,000）時可合併。`minFrames` 預設 1。`peakAt` 是觸發幀中首次達到最大 PGA 的接收時間，`lastTriggeredAt` 是最後一次觸發的接收時間。事件結束時間 `end` 取最後觸發時間加 `frameMs` 與查詢上界的較早者。`count` 是符合條件的總數，`events` 只列最強的 `limit` 筆（預設 20，最多 500）。`detect_events` 每次查詢即時計算，要留下可指名的紀錄用 `save_events`。**單站振動可能來自碰撞或施工，無法單憑觸發結果確認地震。**
+
+1.22.0 及更早版本可能把峰值時間存成最後觸發時間。若原事件的最後觸發列仍在且接收時間符合事件範圍，讀取時會用它校正 `lastTriggeredAt`，不改寫舊紀錄。若該列已過保留期，只能沿用原值。`get_event_similarity` 可讀取 ISO 字串與 Unix 毫秒格式的峰值時間。
 
 **分析成本與併發**
 

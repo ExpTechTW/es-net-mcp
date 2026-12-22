@@ -79,7 +79,7 @@ export async function saveEvents(store, args = {}) {
   const records = dryRun ? [] : candidates.map(candidate => ({
     startAt: Date.parse(candidate.start),
     endAt: Date.parse(candidate.end),
-    lastTriggeredAt: Date.parse(candidate.peakAt),
+    lastTriggeredAt: Date.parse(candidate.lastTriggeredAt),
     firstRowId: candidate.firstRowId,
     lastRowId: candidate.lastRowId,
     detector,
@@ -166,7 +166,7 @@ export function exportEvent(store, args = {}) {
           continue;
         }
         const line = format === 'csv'
-          ? `${new Date(frame.ts).toISOString()},${new Date(frame.receivedAt).toISOString()},${frame.id},${frame.count},${frame.intensity ?? ''},${frame.pga ?? ''},` +
+          ? `${frame.tsIso},${frame.receivedAtIso},${frame.frameId ?? ''},${frame.count},${frame.intensity ?? ''},${frame.pga ?? ''},` +
             `${frame.rms.x ?? ''},${frame.rms.y ?? ''},${frame.rms.z ?? ''},${frame.peak.x ?? ''},${frame.peak.y ?? ''},${frame.peak.z ?? ''},${frame.sensorOnline},${frame.sensorError}\n`
           : `${JSON.stringify(frame)}\n`;
         fs.writeSync(fd, line, null, 'utf8');
@@ -187,7 +187,7 @@ export function exportEvent(store, args = {}) {
     const written = writer.close();
     return { path: written.path, format, rows, bytes: written.bytes, event, historyStatus,
       sampleRate, records: written.records, samples: written.samples,
-      channels: written.traces.map(trace => `${trace.network}.${trace.station}..${trace.channel}`) };
+      channels: written.traces.map(trace => `${trace.network}.${trace.station}.${trace.location}.${trace.channel}`) };
   }
   return { path: target, format, rows, bytes, event, historyStatus, includeWaveform };
 }

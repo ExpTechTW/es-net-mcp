@@ -156,6 +156,7 @@ async function exerciseServer(file) {
       assert.equal(replay.historyStatus, 'complete');
       assert.equal(replay.count, 2);
       assert.equal(replay.frames[0].id, one.firstRowId, 'replay starts at the first trigger');
+      assert.deepEqual(replay.frames.map(f => f.frameId), [1, 2], 'device sequence numbers survive paging');
       const missing = await tool('get_event', { eventId: 99999 });
       assert.equal(missing.isError, true, 'an unknown event id is an error, not an empty result');
       assert.match(missing.content[0].text, /not found/);
@@ -166,7 +167,9 @@ async function exerciseServer(file) {
       assert.equal(csv.format, 'csv');
       assert.equal(csv.rows, replay.expectedFrames);
       assert.equal(csv.bytes, fs.statSync(csvPath).size);
-      assert.match(fs.readFileSync(csvPath, 'utf8').split('\n')[0], /^tsIso,receivedAtIso/);
+      const csvLines = fs.readFileSync(csvPath, 'utf8').trim().split('\n');
+      assert.match(csvLines[0], /^tsIso,receivedAtIso,frameId,/);
+      assert.deepEqual(csvLines.slice(1).map(s => s.split(',')[2]), ['1', '2', '3']);
       const mseedPath = path.join(path.dirname(file), 'event.mseed');
       const mseed = (await tool('export_event', { eventId: one.eventId, format: 'mseed', path: mseedPath, sampleRate: 50 })).structuredContent;
       assert.equal(mseed.rows, replay.expectedFrames);
@@ -174,15 +177,25 @@ async function exerciseServer(file) {
       assert.equal(mseed.channels.length, 3);
       assert.equal(fs.statSync(mseedPath).size % 4096, 0, 'miniSEED records are 4096-byte blocks');
       assert.equal(fs.statSync(mseedPath).size, mseed.bytes);
+      const binary = fs.readFileSync(mseedPath);
+      const channelIds = new Set();
+      for (let pos = 0; pos < binary.length; pos += 4096) {
+        const field = (a, b) => binary.toString('ascii', pos + a, pos + b).trim();
+        channelIds.add([field(18, 20), field(8, 13), field(13, 15), field(15, 18)].join('.'));
+      }
+      assert.deepEqual(new Set(mseed.channels), channelIds, 'channel metadata matches the miniSEED headers');
       // JSONL is summary-only by default; the samples are a separate request.
       const plainPath = path.join(path.dirname(file), 'event.jsonl');
       const plain = (await tool('export_event', { eventId: one.eventId, format: 'jsonl', path: plainPath })).structuredContent;
       // rms/peak also carry an "x" key, so check for the sample array itself.
       const plainRow = JSON.parse(fs.readFileSync(plainPath, 'utf8').trim().split('\n')[0]);
+      assert.equal(plainRow.id, one.firstRowId);
+      assert.equal(plainRow.frameId, 1);
       assert.equal(Array.isArray(plainRow.x), false, 'JSONL omits the samples unless asked');
       const wavePath = path.join(path.dirname(file), 'event-wave.jsonl');
       const wave = (await tool('export_event', { eventId: one.eventId, format: 'jsonl', includeWaveform: true, path: wavePath })).structuredContent;
       const waveRow = JSON.parse(fs.readFileSync(wavePath, 'utf8').trim().split('\n')[0]);
+      assert.equal(waveRow.frameId, plainRow.frameId);
       assert.equal(Array.isArray(waveRow.x), true);
       assert.equal(waveRow.x.length, waveRow.count);
       assert.ok(wave.bytes > plain.bytes, 'asking for the waveform makes the file bigger');
@@ -944,6 +957,7 @@ async function testNoisePdfPresenceAndSimilarity() {
     assert.equal(sim.from, null);
     assert.equal(sim.to, null);
     assert.equal(sim.analysed, 3);
+    assert.equal(sim.events[0].peakAt, new Date(start + 11000).toISOString(), 'numeric peak times are supported too');
     assert.equal(sim.bandHighHz, 25);
     assert.equal(sim.pairs.length, 1, 'only the two 5 Hz events are alike');
     assert.equal(sim.pairs[0].similarity, 1);

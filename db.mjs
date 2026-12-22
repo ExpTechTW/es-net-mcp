@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import { Worker } from 'node:worker_threads';
-import { analyze, analysisOptions } from './analysis.mjs';
+import { analyze, analysisOptions, eventFrameWhere, eventPeakIso } from './analysis.mjs';
 import { intensityBucket } from './decode.mjs';
 import { createMseedWriter, stationFromDeviceId } from './mseed.mjs';
 
@@ -160,7 +160,6 @@ function timeRange(fromMs, toMs, timeField) {
   return { from, to, column: timeField === 'device' ? 'ts' : 'recv_at' };
 }
 const summaryColumns = 'id,ts,recv_at,frame_id,n,intensity,a,pga,rms_x,rms_y,rms_z,pk_x,pk_y,pk_z,online,err';
-const EVENT_FRAME_COLUMNS = 'id,ts,recv_at,n,intensity,pga,rms_x,rms_y,rms_z,pk_x,pk_y,pk_z,online,err';
 
 const mapFrame = (r, includeWaveform) => {
   const out = {
@@ -398,13 +397,13 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     const stEventCount = db.prepare('SELECT COUNT(*) AS c FROM events');
     const stEventPageDesc = db.prepare('SELECT * FROM events ORDER BY start_at DESC, id DESC LIMIT ? OFFSET ?');
     const stEventPageAsc = db.prepare('SELECT * FROM events ORDER BY start_at ASC, id ASC LIMIT ? OFFSET ?');
-    const stEventReplay = db.prepare(`SELECT ${EVENT_FRAME_COLUMNS} FROM frames
-      WHERE id BETWEEN ? AND ? ORDER BY recv_at, id LIMIT ? OFFSET ?`);
-    const stEventReplayWave = db.prepare(`SELECT ${EVENT_FRAME_COLUMNS},wav FROM frames
-      WHERE id BETWEEN ? AND ? ORDER BY recv_at, id LIMIT ? OFFSET ?`);
-    const stEventReplayCount = db.prepare('SELECT COUNT(*) AS c FROM frames WHERE id BETWEEN ? AND ?');
-    const stEventFirstRow = db.prepare('SELECT id FROM frames WHERE id = ?');
-    const stEventLastRow = db.prepare('SELECT id FROM frames WHERE id = ?');
+    const stEventReplay = db.prepare(`SELECT ${summaryColumns} FROM frames
+      WHERE ${eventFrameWhere} ORDER BY recv_at, id LIMIT ? OFFSET ?`);
+    const stEventReplayWave = db.prepare(`SELECT ${summaryColumns},wav FROM frames
+      WHERE ${eventFrameWhere} ORDER BY recv_at, id LIMIT ? OFFSET ?`);
+    const stEventReplayCount = db.prepare(`SELECT COUNT(*) AS c, MIN(id) AS firstId, MAX(id) AS lastId
+      FROM frames WHERE ${eventFrameWhere}`);
+    const stEventLastRow = db.prepare('SELECT recv_at FROM frames WHERE id = ?');
     // COUNT(*) on a 300 MB frames table reads every page and has made
     // get_db_stats take longer than the caller's timeout. Keep the count in a
     // meta row, maintain it on insert/prune, and backfill it once in the
@@ -648,6 +647,14 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       if (!row) return null;
       let detector = {};
       try { detector = JSON.parse(row.detector); } catch { /* keep {} */ }
+      const peakAt = eventPeakIso(row.peak_at);
+      let lastTriggeredAt = row.last_triggered_at;
+      // Through 1.22.0 the saver copied the peak into last_triggered_at.
+      // Recover the actual receive time while the last trigger is retained.
+      if (row.triggered_frames > 1 && peakAt && lastTriggeredAt === Date.parse(peakAt)) {
+        const last = stEventLastRow.get(row.last_row_id)?.recv_at;
+        if (last > lastTriggeredAt && last < row.end_at && last >= row.start_at) lastTriggeredAt = last;
+      }
       return {
         eventId: row.id,
         kind: 'vibration_candidate',
@@ -655,12 +662,12 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
         start: new Date(row.start_at).toISOString(),
         end: new Date(row.end_at).toISOString(),
         durationMs: row.end_at - row.start_at,
-        lastTriggeredAt: new Date(row.last_triggered_at).toISOString(),
+        lastTriggeredAt: new Date(lastTriggeredAt).toISOString(),
         firstRowId: row.first_row_id,
         lastRowId: row.last_row_id,
         triggeredFrames: row.triggered_frames,
         maxPga: row.max_pga,
-        peakAt: row.peak_at,
+        peakAt,
         maxIntensity: row.max_intensity,
         ...(row.max_ratio == null ? {} : { maxRatio: row.max_ratio }),
         savedAt: new Date(row.saved_at).toISOString(),
@@ -737,24 +744,22 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       return { removed: Number(info.changes || 0) };
     };
 
-    // Row ids are the authority for the span: frames can share a timestamp, so a
-    // time range alone would cut the event in a different place on another day.
+    // Count and page exactly the same rows, including on a partially pruned event.
     const replayEvent = ({ event, limit = 100, offset = 0, includeWaveform = false }) => {
       flush();
       const lim = Math.min(Math.max(Number(limit) || 100, 1), 500);
       const off = Math.max(Number(offset) || 0, 0);
-      const first = stEventFirstRow.get(event.firstRowId);
-      const last = stEventLastRow.get(event.lastRowId);
+      const bounds = [event.firstRowId, event.lastRowId, Date.parse(event.start), Date.parse(event.end)];
       const expected = event.lastRowId - event.firstRowId + 1;
-      const retained = Number(stEventReplayCount.get(event.firstRowId, event.lastRowId).c || 0);
+      const { c: retained, firstId, lastId } = stEventReplayCount.get(...bounds);
       const historyStatus = !retained ? 'missing' : (retained < expected ? 'partial' : 'complete');
       const stmt = includeWaveform ? stEventReplayWave : stEventReplay;
-      const rows = stmt.all(event.firstRowId, event.lastRowId, lim + 1, off);
+      const rows = stmt.all(...bounds, lim + 1, off);
       const hasMore = rows.length > lim;
       const page = hasMore ? rows.slice(0, lim) : rows;
       return {
         event, historyStatus,
-        firstRowPresent: !!first, lastRowPresent: !!last,
+        firstRowPresent: firstId === event.firstRowId, lastRowPresent: lastId === event.lastRowId,
         retainedFrames: retained, expectedFrames: expected,
         count: page.length, limit: lim, offset: off,
         hasMore, nextOffset: hasMore ? off + lim : null,

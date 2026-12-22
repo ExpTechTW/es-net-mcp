@@ -166,10 +166,13 @@ assert.equal(unidentified.channels[0], "ES.ESNET.00.SNZ", "a masked or missing d
 const rows = store.query({ fromMs: BASE, toMs: Date.now() + 60000, order: "asc" });
 assert.equal(rows.length, 3);
 const [firstRow, middleRow, lastRow] = rows.map(r => r.id);
+const eventBounds = {
+  startAt: rows[0].receivedAt, endAt: rows[2].receivedAt + 500, lastTriggeredAt: rows[2].receivedAt,
+  firstRowId: firstRow, lastRowId: lastRow,
+};
 const detector = JSON.stringify({ kind: "vibration_candidate", method: "pga", threshold: 8 });
 const one = store.insertEvents([{
-  startAt: BASE, endAt: BASE + 1500, lastTriggeredAt: BASE + 1000,
-  firstRowId: firstRow, lastRowId: lastRow, detector,
+  ...eventBounds, detector,
   triggeredFrames: 3, maxPga: 12, peakAt: new Date(BASE + 1000).toISOString(),
   maxIntensity: 4.5, maxRatio: null,
 }]);
@@ -181,12 +184,11 @@ assert.equal(saved.firstRowId, firstRow);
 assert.equal(saved.lastRowId, lastRow);
 assert.deepEqual(saved.detector, JSON.parse(detector));
 assert.equal(saved.durationMs, 1500);
-assert.equal(saved.lastTriggeredAt, new Date(BASE + 1000).toISOString());
+assert.equal(saved.lastTriggeredAt, rows[2].receivedAtIso);
 assert.equal(saved.maxRatio, undefined, "no ratio is omitted, not null");
 
 const twice = store.insertEvents([{
-  startAt: BASE, endAt: BASE + 1500, lastTriggeredAt: BASE + 1000,
-  firstRowId: firstRow, lastRowId: lastRow, detector,
+  ...eventBounds, detector,
   triggeredFrames: 3, maxPga: 12, peakAt: new Date(BASE + 1000).toISOString(),
   maxIntensity: 4.5, maxRatio: null,
 }]);
@@ -197,8 +199,7 @@ assert.equal(twice.events[0].eventId, saved.eventId, "the existing event is repo
 // Same rows, different detector settings: a different claim about the data, so a
 // separate record that keeps both interpretations addressable.
 const stricter = store.insertEvents([{
-  startAt: BASE, endAt: BASE + 1500, lastTriggeredAt: BASE + 1000,
-  firstRowId: firstRow, lastRowId: lastRow, detector: JSON.stringify({ kind: "vibration_candidate", method: "pga", threshold: 10 }),
+  ...eventBounds, detector: JSON.stringify({ kind: "vibration_candidate", method: "pga", threshold: 10 }),
   triggeredFrames: 2, maxPga: 12, peakAt: new Date(BASE + 1000).toISOString(),
   maxIntensity: 4.5, maxRatio: null,
 }]);
@@ -249,6 +250,75 @@ store.close(); // idempotent
 const again = openStoreSafe({ dbPath: file, retentionDays: 7 });
 assert.equal(again.stats().frames, 3, "rows survive reopen");
 again.close();
+
+// A peak in the middle of a candidate, an end clipped by the query, and an
+// extra quiet frame at the same receive time as the last trigger.
+const eventFile = path.join(dir, 'event-times.db');
+const candidates = openStoreSafe({ dbPath: eventFile, retentionDays: 0 });
+try {
+  const scan = { from: BASE, to: BASE + 1001, threshold: 8 };
+  for (const [i, value] of [9, 15, 10, 1].entries()) {
+    candidates.insertFrame({ ...mkFrame(i, 1), receivedAt: BASE + Math.min(i, 2) * 500,
+      x: [value, 0, 0], frameId: i === 2 ? null : i });
+  }
+  const peak = new Date(BASE + 500).toISOString();
+  const last = new Date(BASE + 1000).toISOString();
+  const detected = (await candidates.runAnalysis('detect_events', scan)).events[0];
+  assert.equal(detected.peakAt, peak);
+  assert.equal(detected.lastTriggeredAt, last);
+  assert.equal(detected.end, new Date(scan.to).toISOString());
+  const result = await callEventTool('save_events', candidates, scan);
+  const [event] = result.events;
+  assert.equal(event.peakAt, peak);
+  assert.equal(event.lastTriggeredAt, last);
+  const { eventId } = event;
+  const similar = await candidates.runAnalysis('get_event_similarity', { from: scan.from, to: scan.to });
+  assert.equal(similar.events[0].peakAt, peak, 'preserve the ISO timestamp saved by save_events');
+  const clip = callEventTool('replay_event', candidates, { eventId, includeWaveform: true });
+  assert.deepEqual(clip.frames.map(f => f.id), [1, 2, 3]);
+  assert.deepEqual(clip.frames.map(f => f.frameId), [0, 1, null]);
+  assert.equal(clip.frames[0].a, 0.3);
+  const exported = callEventTool('export_event', candidates, { eventId, format: 'csv', path: path.join(dir, 'ids.csv') });
+  const csvRows = fs.readFileSync(exported.path, 'utf8').trim().split('\n').slice(1);
+  assert.deepEqual(csvRows.map(line => line.split(',')[2]), ['0', '1', '']);
+
+  // Emulate an older saved candidate without modifying any production history.
+  const raw = new DatabaseSync(eventFile);
+  try {
+    const read = raw.prepare('SELECT last_triggered_at AS t FROM events WHERE id = ?');
+    assert.equal(read.get(eventId).t, BASE + 1000, 'persist the actual final trigger');
+    raw.prepare('UPDATE events SET last_triggered_at = ? WHERE id = ?').run(BASE + 500, eventId);
+    assert.equal(candidates.getEvent({ eventId }).lastTriggeredAt, last);
+    assert.equal(candidates.listEvents().events[0].lastTriggeredAt, last);
+    const rescanned = await callEventTool('save_events', candidates, scan);
+    assert.equal(rescanned.existing, 1);
+    assert.equal(rescanned.events[0].lastTriggeredAt, last);
+    assert.equal(read.get(eventId).t, BASE + 500, 'legacy correction leaves the saved row untouched');
+    raw.exec('DELETE FROM frames WHERE id = 1');
+    const partial = callEventTool('replay_event', candidates, { eventId });
+    assert.equal(partial.historyStatus, 'partial');
+    assert.equal(partial.firstRowPresent, false);
+    assert.equal(partial.lastRowPresent, true);
+    assert.deepEqual(partial.frames.map(f => f.id), [2, 3]);
+  } finally { raw.close(); }
+
+  // INTEGER PRIMARY KEY can start at 1 again once retention removes all frames.
+  candidates.prune(0.000001);
+  for (let i = 0; i < 3; i++) {
+    candidates.insertFrame({ ...mkFrame(i, 1), receivedAt: scan.to + i * 500, frameId: 999 + i });
+  }
+  assert.equal(candidates.query({ order: 'asc' })[0].id, event.firstRowId);
+  const expired = callEventTool('replay_event', candidates, { eventId });
+  assert.equal(expired.historyStatus, 'missing');
+  assert.equal(expired.retainedFrames, 0);
+  assert.equal(expired.firstRowPresent, false);
+  assert.equal(expired.lastRowPresent, false);
+  assert.deepEqual(expired.frames, []);
+  const expiredPath = path.join(dir, 'expired.csv');
+  assert.equal(callEventTool('export_event', candidates, { eventId, format: 'csv', path: expiredPath }).empty, true);
+  assert.equal(fs.existsSync(expiredPath), false);
+  assert.equal((await candidates.runAnalysis('get_event_similarity', {})).analysed, 0);
+} finally { candidates.close(); }
 
 // disabled path must not throw
 const off = openStoreSafe({ dbPath: path.join(dir, "nested", "deep", "x.db") });

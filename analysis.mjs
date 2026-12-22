@@ -490,7 +490,7 @@ function scan(db, o, detect) {
       const end = Math.min(last + o.frameMs, o.to);
       // Callers that persist a candidate need exact row bounds: several frames can
       // share one timestamp, so [start, end) alone cannot cut the event cleanly.
-      return { start: iso(start), end: iso(end), durationMs: end - start, ...e,
+      return { start: iso(start), lastTriggeredAt: iso(last), end: iso(end), durationMs: end - start, ...e,
         ...(o.eventRowIds ? { firstRowId: firstId, lastRowId: lastId } : {}) };
     }),
   };
@@ -1504,6 +1504,15 @@ function dataPresenceMap(db, o) {
   };
 }
 
+// peak_at is TEXT. save_events writes ISO timestamps, but older direct inserts
+// can contain epoch milliseconds stored as decimal strings by SQLite.
+export function eventPeakIso(value) {
+  if (value == null || String(value).trim() === '') return null;
+  const numeric = Number(value);
+  const ms = Number.isFinite(numeric) ? numeric : Date.parse(value);
+  return Number.isSafeInteger(ms) && Number.isFinite(new Date(ms).getTime()) ? iso(ms) : null;
+}
+
 // Event rows: the worker sees the same SQLite file as the store, so the table is
 // read directly instead of routing the request back through the main thread.
 function storedEvents(db, o) {
@@ -1525,18 +1534,22 @@ function storedEvents(db, o) {
     // Row values may be null or stored as text depending on how the event was
     // written, so normalise before any of them reach a date constructor.
     const num = v => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
-    return rows.map(r => ({ ...r, startAt: num(r.startAt), endAt: num(r.endAt), peakAt: num(r.peakAt) }));
+    return rows.map(r => ({ ...r, startAt: num(r.startAt), endAt: num(r.endAt), peakAt: eventPeakIso(r.peakAt) }));
   } catch {
     return null;
   }
 }
 
+// Row IDs disambiguate simultaneous frames. The receive bounds exclude IDs
+// reused by SQLite after retention emptied the frames table.
+export const eventFrameWhere = 'id BETWEEN ? AND ? AND recv_at >= ? AND recv_at < ?';
+
 // Three-axis summed spectrum of one stored event, with the sample rate derived
 // from the rows themselves because the database does not store it.
 function eventSpectrum(db, event, frameMs) {
   const rows = db.prepare(`SELECT recv_at, n, wav FROM frames
-    WHERE id BETWEEN ? AND ? AND wav IS NOT NULL AND n > 0 ORDER BY id LIMIT 200`)
-    .all(event.firstRowId, event.lastRowId);
+    WHERE ${eventFrameWhere} AND wav IS NOT NULL AND n > 0 ORDER BY recv_at, id LIMIT 200`)
+    .all(event.firstRowId, event.lastRowId, event.startAt, event.endAt);
   const x = [], y = [], z = [];
   let first = null, last = null;
   for (const r of rows) {
@@ -1614,7 +1627,7 @@ function eventSimilarity(db, o) {
       durationMs: event.endAt - event.startAt,
       triggeredFrames: event.triggeredFrames,
       maxPga: event.maxPga,
-      peakAt: event.peakAt == null ? null : iso(event.peakAt),
+      peakAt: event.peakAt,
       samples: spectrum.samples,
       sampleRateHz: +spectrum.fs.toPrecision(6),
       totalEnergy,
