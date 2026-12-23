@@ -216,6 +216,15 @@ export const ANALYSIS_TOOLS = [
     interval: { type: 'string', enum: ['day', 'week'], default: 'day' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset for day and week boundaries, default Taiwan UTC+8.'),
   }),
+  tool('get_retention_impact', 'Estimate what a retention cutoff would prune: frames, status, gap records and saved events below the cutoff, and which later events would lose waveform frames. Use before to state the cutoff directly, or keepDays to derive it from now; before wins when both are given.', {
+    before: time('Cutoff time, ISO with zone or epoch ms. Events and frames at or after this are retained.'),
+    keepDays: { type: 'number', exclusiveMinimum: 0, description: 'Derive the cutoff as now minus keepDays days. Defaults to 7 when neither before nor keepDays is given.' },
+  }),
+  tool('get_event_review_queue', 'List stored events needing manual review: uncategorized, no source, low or missing confidence, or overlapping another event\'s frame rows.', {
+    ...range,
+    minConfidence: { type: 'number', minimum: 0, maximum: 1, default: 0.5, description: 'Confidence below this counts as low; missing confidence also counts.' },
+    limit: integer(1, 200, 20, 'Maximum queue entries to return.'),
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -260,6 +269,21 @@ export function analysisOptions(name, args, now = Date.now()) {
   if (o.method === 'sta_lta' && (o.staFrames >= o.ltaFrames || o.ratio <= 1 || o.ratio > o.ltaFrames / o.staFrames)) {
     throw new Error('STA/LTA requires staFrames < ltaFrames and 1 < ratio <= ltaFrames / staFrames');
   }
+  if (name === 'get_retention_impact') {
+    o.now = now;
+    if (args.before !== undefined) {
+      o.cutoffMs = timestamp(args.before);
+      o.before = args.before;
+    } else if (args.keepDays !== undefined) {
+      if (!Number.isFinite(Number(args.keepDays)) || Number(args.keepDays) <= 0) throw new Error('keepDays must be a positive number');
+      o.keepDays = Number(args.keepDays);
+      o.cutoffMs = now - o.keepDays * DAY;
+    } else {
+      o.keepDays = 7;
+      o.cutoffMs = now - 7 * DAY;
+    }
+    return o;
+  }
   if (name === 'get_daily_report') {
     const shift = o.utcOffsetMinutes * 60000;
     o.date ??= iso(now + shift).slice(0, 10);
@@ -293,6 +317,9 @@ export function analysisOptions(name, args, now = Date.now()) {
     o.compareFrom = timestamp(o.compareFrom);
     o.compareTo = o.compareTo === undefined ? o.compareFrom + (o.to - o.from) : timestamp(o.compareTo);
     if (o.compareFrom >= o.compareTo) throw new Error('compareFrom must precede compareTo');
+  }
+  if (name === 'get_event_review_queue' && !(o.minConfidence >= 0 && o.minConfidence <= 1)) {
+    throw new Error('minConfidence must be between 0 and 1');
   }
   if (name === 'get_adaptive_threshold' && !(o.quantile > 0.5 && o.quantile < 1)) {
     throw new Error('quantile must be above 0.5 and below 1');
@@ -2043,6 +2070,84 @@ function eventDuplicates(db, o) {
   return { duplicatePairs: pairs.length, pairs: pairs.slice(0, o.limit), level: 'warning', warnings: ['duplicate_events'] };
 }
 
+function retentionImpact(db, o) {
+  const cutoff = o.cutoffMs;
+  const counts = { frames: { removable: 0, total: 0 }, status: { removable: 0, total: 0 }, gaps: { removable: 0, total: 0 }, events: { removable: 0, total: 0 } };
+  try {
+    const r = db.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(recv_at < ?), 0) AS removable FROM frames`).get(cutoff);
+    counts.frames = { removable: Number(r.removable || 0), total: Number(r.total || 0) };
+  } catch { /* frames table unavailable: leave zeros */ }
+  try {
+    const r = db.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(ts < ?), 0) AS removable FROM status_log`).get(cutoff);
+    counts.status = { removable: Number(r.removable || 0), total: Number(r.total || 0) };
+  } catch { /* status_log unavailable */ }
+  try {
+    const r = db.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(at_ms < ?), 0) AS removable FROM gap_log`).get(cutoff);
+    counts.gaps = { removable: Number(r.removable || 0), total: Number(r.total || 0) };
+  } catch { /* gap_log unavailable */ }
+  let eventRows = null;
+  try {
+    eventRows = db.prepare(`SELECT id, start_at AS startAt, first_row_id AS firstRowId, last_row_id AS lastRowId FROM events`).all();
+    counts.events = { removable: eventRows.filter(r => r.startAt != null && Number(r.startAt) < cutoff).length, total: eventRows.length };
+  } catch { eventRows = null; }
+  let partial = 0, missing = 0;
+  if (eventRows) {
+    for (const r of eventRows) {
+      if (r.startAt == null || Number(r.startAt) < cutoff) continue;
+      if (r.firstRowId == null || r.lastRowId == null || !Number.isFinite(Number(r.firstRowId)) || !Number.isFinite(Number(r.lastRowId))) continue;
+      let retained = 0;
+      try {
+        const q = db.prepare(`SELECT COUNT(*) AS c FROM frames WHERE id BETWEEN ? AND ? AND recv_at >= ?`).get(Number(r.firstRowId), Number(r.lastRowId), cutoff);
+        retained = Number(q.c || 0);
+      } catch { retained = 0; }
+      const expected = Number(r.lastRowId) - Number(r.firstRowId) + 1;
+      if (retained < expected) { if (retained === 0) missing++; else partial++; }
+    }
+  }
+  const warnings = [];
+  if (cutoff > o.now) warnings.push('cutoff_in_future');
+  if (counts.frames.total === 0) warnings.push('no_frames');
+  if (eventRows === null) warnings.push('no_events_table');
+  if (counts.events.removable > 0 || counts.frames.removable > 0 || counts.status.removable > 0 || counts.gaps.removable > 0 || partial > 0 || missing > 0) {
+    warnings.push('prune_would_remove_data');
+  } else if (!warnings.includes('no_frames') && eventRows !== null) {
+    warnings.push('nothing_to_prune');
+  }
+  const level = (counts.frames.total === 0 && counts.events.total === 0) ? 'unknown' : (warnings.includes('cutoff_in_future') || partial > 0 || missing > 0 || counts.events.removable > 0 || counts.frames.removable > 0 || counts.status.removable > 0 || counts.gaps.removable > 0 ? 'warning' : 'ok');
+  return {
+    cutoff: iso(cutoff), frames: { removable: counts.frames.removable, total: counts.frames.total, pctRemovable: counts.frames.total ? +(counts.frames.removable / counts.frames.total * 100).toPrecision(6) : null },
+    status: counts.status, gaps: counts.gaps, events: counts.events,
+    eventsLosingFrames: { partial, missing }, warnings, level,
+  };
+}
+
+function eventReviewQueue(db, o) {
+  const empty = { total: 0, queue: [], level: 'unknown', warnings: ['no_events_table'] };
+  let rows = null;
+  try {
+    rows = db.prepare(`SELECT id, start_at AS startAt, first_row_id AS firstRowId, last_row_id AS lastRowId, category AS category, confidence AS confidence, source AS source FROM events WHERE start_at >= ? AND start_at < ? ORDER BY start_at, id`).all(o.from, o.to);
+  } catch { rows = null; }
+  if (!rows) return { ...empty };
+  if (!rows.length) return { ...empty, warnings: ['no_events'] };
+  const flagged = [];
+  for (const r of rows) {
+    const reasons = [];
+    if (r.category == null || String(r.category).trim() === '') reasons.push('uncategorized');
+    if (r.source == null || String(r.source).trim() === '') reasons.push('no_source');
+    if (r.confidence == null || !Number.isFinite(Number(r.confidence)) || Number(r.confidence) < o.minConfidence) reasons.push('low_confidence');
+    let overlapWith;
+    if (r.firstRowId != null && r.lastRowId != null && Number.isFinite(Number(r.firstRowId)) && Number.isFinite(Number(r.lastRowId))) {
+      const other = rows.find(x => x.id !== r.id && x.firstRowId != null && x.lastRowId != null && Number.isFinite(Number(x.firstRowId)) && Number.isFinite(Number(x.lastRowId)) && Math.min(Number(r.lastRowId), Number(x.lastRowId)) - Math.max(Number(r.firstRowId), Number(x.firstRowId)) + 1 > 0);
+      if (other) { reasons.push('duplicate'); overlapWith = other.id; }
+    }
+    if (reasons.length) flagged.push({ eventId: r.id, start: iso(Number(r.startAt)), reasons, category: r.category ?? null, confidence: r.confidence ?? null, source: r.source ?? null, ...(overlapWith !== undefined ? { overlapWith } : {}), _startMs: Number(r.startAt) });
+  }
+  if (!flagged.length) return { total: 0, queue: [], level: 'ok', warnings: ['all_labeled'] };
+  flagged.sort((a, b) => b.reasons.length - a.reasons.length || b._startMs - a._startMs);
+  const queue = flagged.slice(0, o.limit).map(({ _startMs, ...rest }) => rest);
+  return { total: flagged.length, queue, level: 'warning', warnings: [] };
+}
+
 function eventCategoryTrend(db, o) {
   const empty = { interval: o.interval, utcOffsetMinutes: o.utcOffsetMinutes, total: 0, categories: {}, buckets: [], level: 'unknown', warnings: ['no_events_table'] };
   let rows = null;
@@ -2590,6 +2695,8 @@ export function analyze(db, name, o) {
     case 'get_event_catalog_summary': return { ...bounds, ...eventCatalogSummary(db, o) };
     case 'get_event_duplicates': return { ...bounds, ...eventDuplicates(db, o) };
     case 'get_event_category_trend': return { ...bounds, ...eventCategoryTrend(db, o) };
+    case 'get_retention_impact': return retentionImpact(db, o);
+    case 'get_event_review_queue': return { ...bounds, ...eventReviewQueue(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

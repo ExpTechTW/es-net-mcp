@@ -64,6 +64,17 @@ export const EVENT_TOOLS = [
     sampleRate: { type: 'number', exclusiveMinimum: 0, description: 'miniSEED only: sampling rate in Hz, default 50.' },
     includeWaveform: { type: 'boolean', default: false, description: 'JSONL only: include the stored x, y and z arrays.' },
   }, ['eventId']),
+  tool('export_events', 'Export a filtered batch of saved event catalog entries (metadata only) to a single CSV or JSONL file. At most 500 events.', {
+    format: { type: 'string', enum: ['csv', 'jsonl'], default: 'csv', description: 'Output format.' },
+    path: { type: 'string', description: 'Output file path, default <temp>/es-net-events-<ms>.<fmt>' },
+    from: { type: ['string', 'integer'], description: 'Inclusive event start: ISO with zone or epoch ms.' },
+    to: { type: ['string', 'integer'], description: 'Exclusive event start: ISO with zone or epoch ms.' },
+    minPga: { type: 'number', exclusiveMinimum: 0, description: 'Only events whose peak PGA is at least this value.' },
+    category: { type: 'string', description: 'Only events with this category.' },
+    source: { type: 'string', description: 'Only events with this source.' },
+    limit: { type: 'integer', minimum: 1, maximum: 500, default: 500, description: 'Maximum events to export.' },
+    order: { type: 'string', enum: ['asc', 'desc'], default: 'desc', description: 'Order by event start time.' },
+  }),
   tool('prune_events', 'Delete saved candidates, either older than before/keepDays or by explicit ids. Frames are untouched, so this only forgets the candidate records.', {
     before: { type: ['string', 'integer'], description: 'Delete candidates starting before this time: ISO with zone or epoch ms.' },
     keepDays: { type: 'number', exclusiveMinimum: 0, description: 'Shorthand for before = now - keepDays days.' },
@@ -220,6 +231,64 @@ export function exportEvent(store, args = {}) {
   return { path: target, format, rows, bytes, event, historyStatus, includeWaveform };
 }
 
+const EVENT_EXPORT_FIELDS = ['eventId', 'start', 'end', 'durationMs', 'maxPga', 'triggeredFrames', 'category', 'confidence', 'source', 'notes', 'detector'];
+function csvEscape(value) {
+  const s = value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+  return /[",\n\r]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s;
+}
+export function exportEvents(store, args = {}) {
+  const requestedFormat = String(args.format ?? 'csv').toLowerCase();
+  if (requestedFormat !== 'csv' && requestedFormat !== 'jsonl') throw new Error('format must be csv or jsonl');
+  const format = requestedFormat;
+  if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500)) throw new Error('limit must be an integer between 1 and 500');
+  if (args.order !== undefined && args.order !== 'asc' && args.order !== 'desc') throw new Error('order must be asc or desc');
+  const timeMs = (value, label) => {
+    if (value === undefined) return null;
+    const ms = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : typeof value === 'number' ? value : Date.parse(value);
+    if (!Number.isFinite(new Date(ms).getTime())) throw new Error(`${label} must be an ISO timestamp or epoch ms`);
+    return ms;
+  };
+  const fromMs = timeMs(args.from, 'from');
+  const toMs = timeMs(args.to, 'to');
+  if (fromMs != null && toMs != null && fromMs >= toMs) throw new Error('from must precede to');
+  let minPga = null;
+  if (args.minPga !== undefined) {
+    minPga = Number(args.minPga);
+    if (!Number.isFinite(minPga) || minPga <= 0) throw new Error('minPga must be a positive number');
+  }
+  const limit = args.limit ?? 500;
+  const collected = [];
+  let offset = 0;
+  while (collected.length < limit) {
+    const page = store.listEvents({ limit: Math.min(limit - collected.length, 500), offset, order: args.order ?? 'desc', fromMs, toMs, minPga, category: args.category ?? null, source: args.source ?? null });
+    if (!page.events?.length) break;
+    collected.push(...page.events);
+    if (!page.hasMore) break;
+    offset = page.nextOffset ?? (offset + page.events.length);
+    if (offset >= (page.total ?? 0)) break;
+  }
+  if (!collected.length) return { path: null, format, rows: 0, bytes: 0, empty: true };
+  const target = args.path || path.join(os.tmpdir(), `es-net-events-${Date.now()}.${format}`);
+  const fd = fs.openSync(target, 'wx');
+  let bytes = 0;
+  try {
+    if (format === 'csv') {
+      const header = EVENT_EXPORT_FIELDS.join(',') + '\n';
+      fs.writeSync(fd, header, null, 'utf8'); bytes += Buffer.byteLength(header);
+      for (const e of collected) {
+        const line = EVENT_EXPORT_FIELDS.map(f => csvEscape(e[f])).join(',') + '\n';
+        fs.writeSync(fd, line, null, 'utf8'); bytes += Buffer.byteLength(line);
+      }
+    } else {
+      for (const e of collected) {
+        const line = JSON.stringify(Object.fromEntries(EVENT_EXPORT_FIELDS.map(f => [f, e[f] ?? null]))) + '\n';
+        fs.writeSync(fd, line, null, 'utf8'); bytes += Buffer.byteLength(line);
+      }
+    }
+  } finally { fs.closeSync(fd); }
+  return { path: target, format, rows: collected.length, bytes };
+}
+
 export function pruneEvents(store, args = {}) {
   const eventIds = Array.isArray(args.eventIds) && args.eventIds.length ? args.eventIds : null;
   let beforeMs = null;
@@ -249,6 +318,7 @@ export function callEventTool(name, store, args = {}) {
     case 'get_event': return getEvent(store, args);
     case 'replay_event': return replayEvent(store, args);
     case 'export_event': return exportEvent(store, args);
+    case 'export_events': return exportEvents(store, args);
     case 'prune_events': return pruneEvents(store, args);
     default: throw new Error(`unknown event tool ${name}`);
   }

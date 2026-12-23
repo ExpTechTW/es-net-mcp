@@ -262,6 +262,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_event` | 查看已存事件的偵測設定、起訖時間、最後觸發時間、峰值時間、幀列範圍與觸發幀數 |
 | `replay_event` | 回放首末觸發列之間且接收時間在事件內的幀，可帶波形。部分或全部幀已過保留期時回報 `partial` 或 `missing` |
 | `export_event` | 把單一事件寫成檔案：**miniSEED**（三軸波形，給 ObsPy／SeisComP）、CSV 或 JSONL；用的是事件的幀列範圍，所以內容與 `replay_event` 一致 |
+| `export_events` | 批次把符合篩選條件的已存事件目錄（僅 metadata）寫成單一 CSV 或 JSONL 檔；最多 500 列 |
 | `prune_events` | 刪除已存事件：`before`／`keepDays` 依時間，或 `eventIds` 指定；只刪事件紀錄，不動幀 |
 | `set_alert_rule` | 設定即時 PGA 警報規則：`threshold`、`cooldownMs`（預設 30000）、可選 `webhookUrl`；`capture:true` 會把觸發前後的視窗自動存成事件（`capturePreMs` 預設 10000、`capturePostMs` 預設 20000）；`enabled:false` 保留規則但停用，`clear:true` 移除規則 |
 | `get_alert_status` | 目前規則、累計觸發／被冷卻抑制次數、通知與 webhook 成功失敗計數、自動捕捉次數與 `lastCapture`、最後一次警報時間 |
@@ -295,11 +296,13 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_event_catalog_summary` | 已存事件依分類或來源彙總：每組筆數、平均信心度、峰值 PGA、平均持續時間與平均觸發幀數，無標籤者歸 `uncategorized` |
 | `get_event_duplicates` | 已存事件中幀列範圍重疊的配對：同一振動被不同偵測設定各存一次的線索，附重疊幀數與雙方偵測設定 |
 | `get_event_category_trend` | 已存事件按當地日或週分組的分類明細：每時段各分類筆數，附整體分類總數 |
+| `get_retention_impact` | 估算保留期截止點會刪掉什麼：幀、狀態、缺口紀錄與已存事件的 removable 計數，及哪些事件會因此失去波形 |
+| `get_event_review_queue` | 列出待人工檢視的已存事件：無分類、無來源、信心度過低或幀列重疊，附判定原因 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-41 個歷史分析工具中，多數可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+43 個歷史分析工具中，多數可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列號。以相同參數重掃同一時段會沿用既有事件，改用不同門檻則會另存一筆。`list_events` 可用 `from`（含）、`to`（不含）依事件開始時間篩選，也可用 `minPga` 只列峰值達門檻的候選；回傳的 `total` 與 `filters` 都反映套用後的條件。`replay_event`、`export_event` 與 `get_event_similarity` 只讀取列號在 `first_row_id` 到 `last_row_id` 之間、且接收時間落在 `[start, end)` 的幀。這樣能區分同一毫秒的多筆資料，也能排除清空後重用列號、時間在事件外的新幀。保留期清掉舊幀後事件仍在，回放會標示 `historyStatus` 為 `partial` 或 `missing`，並附 `retainedFrames` 和 `expectedFrames`。
 
@@ -328,6 +331,7 @@ SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列
 | 已存事件的清單 | `list_events` | `{"limit":20,"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","minPga":8}` |
 | 回放某個事件的波形 | `replay_event` | `{"eventId":3,"includeWaveform":true,"limit":40}` |
 | 把某個事件存成檔案給別人 | `export_event` | `{"eventId":3,"format":"mseed","path":"G:/tmp/es-3.mseed"}` |
+| 批次匯出事件目錄給分析 | `export_events` | `{"format":"csv","from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00"}` |
 | 清掉 30 天前的事件紀錄 | `prune_events` | `{"keepDays":30}` |
 | 這批振動有沒有對上官方地震報告 | `match_earthquakes` | `{"from":"2026-01-01T03:00:00+08:00","to":"2026-01-01T04:00:00+08:00","threshold":8,"stationLat":25.03,"stationLon":121.56,"reports":[{"id":"CWA-1","time":"2026-01-01T03:12:10+08:00","magnitude":5.2,"lat":24.1,"lon":121.6}]}` |
 | PGA 超過 10 就在串流上通知我 | `set_alert_rule` | `{"threshold":10,"cooldownMs":60000}` |
@@ -359,6 +363,8 @@ SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列
 | 已存事件大多被標成哪一類 | `get_event_catalog_summary` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","by":"category"}` |
 | 有沒有同一段振動被存了兩次 | `get_event_duplicates` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00"}` |
 | 這幾天事件分類有沒有變化 | `get_event_category_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","interval":"day"}` |
+| 保留 7 天會刪掉多少資料 | `get_retention_impact` | `{"keepDays":7}` |
+| 哪些已存事件還沒標好、需要人工檢視 | `get_event_review_queue` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00"}` |
 | 產生 SeedLink 客戶端要的測站中繼資料 | `export_stationxml` | `{"path":"G:/tmp/ES.686D0.xml"}` |
 
 **時間與估計值**
@@ -573,6 +579,14 @@ node server.mjs --ip <DEVICE_IP> --no-db-identity          # 明確關閉（預�
 ```
 
 `net_log` 只在有 `--db-identity` 時才會被查詢與清理；`get_identity` 讀取最後一列，且**仍受脫敏控制**（脫敏開時 SSID 為 `***`、IP 為 `192.168.x.x`）。要匯出完整識別紀錄請自行用 sqlite 工具讀 `net_log`。
+
+**保留期與批次匯出**
+
+`get_retention_impact` 估算某個保留期截止點會刪掉什麼：`before`（ISO 或 epoch ms）直接給截止點，或 `keepDays`（>0）以 `now - keepDays 天` 計算；兩者都沒給時預設 `keepDays` 7，兩者都給時以 `before` 為準。回傳 `cutoff`、各表（`frames`、`status`、`gaps`、`events`）的 `removable`／`total`（幀另附 `pctRemovable`），以及 `eventsLosingFrames`：`start_at >= cutoff` 但幀列範圍內已無足夠保留幀的事件，區分為 `partial`（部分殘缺）與 `missing`（全部殘缺）。這是只讀估算，不會真的刪除任何資料；`events` 或 `gap_log` 表不存在時回空計數與 `no_events_table` 警示，截止點在未來時回報 `cutoff_in_future`。
+
+`get_event_review_queue` 列出 `from`（含）至 `to`（不含）內待人工檢視的已存事件：判定原因包括 `uncategorized`（無分類）、`no_source`（無來源）、`low_confidence`（信心度缺失或低於 `minConfidence`，預設 0.5）與 `duplicate`（幀列範圍與另一筆重疊，附 `overlapWith`）。依原因數多寡、再依開始時間新到舊排序，`limit`（預設 20，最多 200）限制回傳筆數；`total` 是符合條件的事件總數。無事件或事件表不存在時回空結果與 `no_events`／`no_events_table`；全部事件都已標記時回報 `all_labeled`。
+
+`export_events` 把符合 `from`／`to`、`minPga`、`category`、`source` 篩選條件的已存事件目錄（僅 metadata，不含波形）批次匯出成單一 CSV 或 JSONL 檔，`limit` 預設 500、最多 500 列，`order` 預設 `desc`。未指定 `path` 時寫到系統暫存目錄的 `es-net-events-<毫秒時間戳>.<format>`，開檔用獨佔模式（`wx`），既有檔案不會被覆蓋。無符合事件時不留檔，回報 `empty: true`、`path: null`。CSV 欄位包括 `eventId`、`start`、`end`、`durationMs`、`maxPga`、`triggeredFrames`、`category`、`confidence`、`source`、`notes`、`detector`；含逗號、引號或換行的欄位會以 CSV 引號規則跳脫。JSONL 每列為同一組欄位的 JSON 物件。
 
 ## 常駐 daemon 與 attach 模式
 

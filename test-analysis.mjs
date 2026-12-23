@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Worker, isMainThread } from 'node:worker_threads';
 import { openStoreSafe, SQLITE_AVAILABLE } from './db.mjs';
 import { ANALYSIS_TOOLS, analysisOptions } from './analysis.mjs';
-import { EVENT_TOOLS } from './events.mjs';
+import { EVENT_TOOLS, exportEvents } from './events.mjs';
 
 // The tools this file imports directly. server.mjs also spreads EVENT_TOOLS, so
 // the full tool list is asserted as a superset where the server is exercised.
@@ -19,9 +19,9 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_recording_segments', 'get_data_recovery', 'get_restart_impact',
   'get_power_profile', 'get_network_profile', 'get_daily_digest',
   'get_memory_profile', 'get_cpu_profile', 'get_tilt_profile',
-  'get_event_catalog_summary', 'get_event_duplicates', 'get_event_category_trend', 'get_daily_report'];
+  'get_event_catalog_summary', 'get_event_duplicates', 'get_event_category_trend', 'get_retention_impact', 'get_event_review_queue', 'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
-const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events'];
+const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'export_events', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
 const names = [...analysisNames, ...quakeNames, ...eventNames, ...alertNames];
 const date = '2025-01-01';
@@ -65,7 +65,7 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 73);
+    assert.equal(new Set(tools).size, 76);
     assert.ok(tools.includes('get_gap_diagnostics'));
     assert.ok(tools.includes('get_performance_diagnostics'));
     const diagnostics = (await tool('get_gap_diagnostics')).structuredContent;
@@ -80,7 +80,8 @@ async function exerciseServer(file) {
     assert.equal(live.windowMs, 1800000);
     assert.equal(live.windowCoverage.historyCap, 3600);
     assert.equal(live.windowCoverage.coverage, 0);
-    const argsFor = name => name === 'get_daily_report' ? { date }
+    const argsFor = name => name === 'get_retention_impact' ? { before: new Date(start + 120000).toISOString() }
+      : name === 'get_daily_report' ? { date }
       : name === 'match_earthquakes' ? { ...range, threshold: 8, reports: [{ id: 't', time: new Date(start + 500).toISOString(), magnitude: 4 }] }
       : name === 'get_event_comparison' || name === 'compare_periods' ? { ...range, compareFrom: start + 60000 }
       : name === 'get_signal_quality_timeline' || name === 'get_spectral_trend' || name === 'get_noise_spectrum_pdf'
@@ -94,6 +95,7 @@ async function exerciseServer(file) {
       const data = result.structuredContent;
       assert.deepEqual(JSON.parse(result.content[0].text), data);
       if (!file) assert.equal(data.enabled, false);
+      else if (name === 'get_retention_impact') assert.equal(data.cutoff, new Date(start + 120000).toISOString());
       else assert.equal(data.from, new Date(start).toISOString());
       assert.doesNotMatch(JSON.stringify(data), /private-ssid|chipId|hostname|bssid/i);
     }
@@ -457,6 +459,115 @@ async function testEventCatalog() {
     assert.deepEqual(noTrend.buckets, []);
     assert.ok(noTrend.warnings.includes('no_events'));
   } finally { store.close(); }
+}
+
+async function testRetentionAndExport() {
+  // Empty DB: no frames, no events.
+  {
+    const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+    assert.ok(store.enabled, store.reason);
+    try {
+      const r = await store.runAnalysis('get_retention_impact', { before: start });
+      assert.equal(r.cutoff, new Date(start).toISOString());
+      assert.equal(r.frames.total, 0);
+      assert.equal(r.frames.removable, 0);
+      assert.equal(r.events.total, 0);
+      assert.equal(r.eventsLosingFrames.partial, 0);
+      assert.equal(r.eventsLosingFrames.missing, 0);
+      assert.ok(r.warnings.includes('no_frames'));
+      assert.equal(r.level, 'unknown');
+      const q = await store.runAnalysis('get_event_review_queue', { from: start, to: start + 10000 });
+      assert.equal(q.total, 0);
+      assert.deepEqual(q.queue, []);
+      assert.ok(q.warnings.includes('no_events'));
+    } finally { store.close(); }
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-retention-'));
+  try {
+    const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+    assert.ok(store.enabled, store.reason);
+    try {
+      // 10 frames at start..start+4500 (500 ms apart).
+      for (let i = 0; i < 10; i++) {
+        store.insertFrame({ receivedAt: start + i * 500, ts: start + i * 500 - 10, frameId: i, n: 1, x: [1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+      }
+      const frameIds = store.query({ fromMs: start, toMs: start + 10000, order: 'asc', limit: 100 }).map(f => f.id);
+      assert.equal(frameIds.length, 10);
+      const inserted = store.insertEvents([
+        { startAt: start + 1000, endAt: start + 3000, lastTriggeredAt: start + 2000, firstRowId: frameIds[2], lastRowId: frameIds[4], detector: 'det-a', triggeredFrames: 3, maxPga: 10, peakAt: start + 2000, category: 'earthquake', confidence: 0.9, source: 'CWA', notes: null },
+        { startAt: start + 2000, endAt: start + 4000, lastTriggeredAt: start + 3000, firstRowId: frameIds[3], lastRowId: frameIds[5], detector: 'det-b', triggeredFrames: 3, maxPga: 12, peakAt: start + 3000, category: null, confidence: 0.1, source: null, notes: 'bad, "quoted"\nline' },
+        { startAt: start + 6000, endAt: start + 8000, lastTriggeredAt: start + 7000, firstRowId: frameIds[8], lastRowId: frameIds[9], detector: 'det-c', triggeredFrames: 2, maxPga: 9, peakAt: start + 7000, category: 'explosion', confidence: 0.9, source: 'local', notes: null },
+      ]);
+      assert.equal(inserted.saved, 3);
+      // Cutoff at start+2500: first two events are below cutoff (removable events),
+      // second event's frames are below cutoff too; third event is after cutoff and its
+      // frames are retained, so eventsLosingFrames must stay 0 for this cutoff.
+      const mid = await store.runAnalysis('get_retention_impact', { before: start + 2500 });
+      assert.equal(mid.cutoff, new Date(start + 2500).toISOString());
+      assert.equal(mid.frames.total, 10);
+      assert.equal(mid.frames.removable, 5);
+      assert.equal(mid.events.total, 3);
+      assert.equal(mid.events.removable, 2);
+      assert.equal(mid.eventsLosingFrames.partial, 0);
+      assert.equal(mid.eventsLosingFrames.missing, 0);
+      // Cutoff at start+3500: first event removable, second event (start 2000) also removable,
+      // so still no losing-frames event; frames removable = 7.
+      const late = await store.runAnalysis('get_retention_impact', { before: start + 3500 });
+      assert.equal(late.frames.removable, 7);
+      assert.equal(late.events.removable, 2);
+      assert.equal(late.eventsLosingFrames.partial, 0);
+      assert.equal(late.eventsLosingFrames.missing, 0);
+      // Cutoff after all frames: everything removable, nothing losing (all events are removable).
+      const after = await store.runAnalysis('get_retention_impact', { before: start + 10000 });
+      assert.equal(after.frames.removable, 10);
+      assert.equal(after.events.removable, 3);
+      assert.equal(after.eventsLosingFrames.partial, 0);
+      assert.equal(after.eventsLosingFrames.missing, 0);
+      // Very old cutoff: nothing to prune.
+      const old = await store.runAnalysis('get_retention_impact', { before: start - 10000 });
+      assert.equal(old.frames.removable, 0);
+      assert.equal(old.events.removable, 0);
+      assert.ok(old.warnings.includes('nothing_to_prune'));
+      // Cutoff between event 3's frames and its start: event 3 is not removable
+      // (start >= cutoff) but one of its frame rows is below the cutoff.
+      const partial = await store.runAnalysis('get_retention_impact', { before: start + 4500 });
+      assert.equal(partial.events.removable, 2);
+      assert.equal(partial.eventsLosingFrames.partial, 1);
+      assert.equal(partial.eventsLosingFrames.missing, 0);
+      // Review queue: second event is uncategorized, no source, low confidence and overlaps first.
+      const queue = await store.runAnalysis('get_event_review_queue', { from: start, to: start + 10000 });
+      assert.equal(queue.total, 2);
+      assert.equal(queue.queue.length, 2);
+      assert.equal(queue.queue[0].eventId, inserted.events[1].eventId);
+      assert.ok(queue.queue[0].reasons.includes('uncategorized'));
+      assert.ok(queue.queue[0].reasons.includes('no_source'));
+      assert.ok(queue.queue[0].reasons.includes('low_confidence'));
+      assert.ok(queue.queue[0].reasons.includes('duplicate'));
+      assert.equal(queue.queue[0].overlapWith, inserted.events[0].eventId);
+      assert.equal(queue.queue[1].eventId, inserted.events[0].eventId);
+      assert.ok(queue.queue[1].reasons.includes('duplicate'));
+      // Export: CSV with escaping, then JSONL, then empty filter.
+      const csvPath = path.join(dir, 'events.csv');
+      const csv = exportEvents(store, { format: 'csv', path: csvPath, from: start, to: start + 10000 });
+      assert.equal(csv.rows, 3);
+      assert.ok(csv.bytes > 0);
+      const csvText = fs.readFileSync(csvPath, 'utf8');
+      assert.ok(csvText.startsWith('eventId,start,end,'));
+      assert.ok(csvText.includes('"bad, ""quoted""\nline"'), 'CSV must quote fields containing commas, quotes and newlines');
+      assert.ok(csvText.includes('earthquake') && csvText.includes('explosion'));
+      const jsonlPath = path.join(dir, 'events.jsonl');
+      const jsonl = exportEvents(store, { format: 'jsonl', path: jsonlPath, from: start, to: start + 10000 });
+      assert.equal(jsonl.rows, 3);
+      assert.equal(jsonl.format, 'jsonl');
+      const jsonlLines = fs.readFileSync(jsonlPath, 'utf8').trim().split('\n');
+      assert.equal(jsonlLines.length, 3);
+      assert.ok(JSON.parse(jsonlLines[0]).eventId);
+      const emptyExport = exportEvents(store, { format: 'csv', from: start + 20000, to: start + 30000 });
+      assert.equal(emptyExport.empty, true);
+      assert.equal(emptyExport.path, null);
+      assert.equal(emptyExport.rows, 0);
+    } finally { store.close(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
 }
 
 function testCapacity() {
@@ -1534,7 +1645,7 @@ if (!isMainThread) {
   await import('./server.mjs');
 } else {
   assert.deepEqual(ANALYSIS_TOOLS.map(t => t.name), [...analysisNames, ...quakeNames]);
-  assert.deepEqual(EVENT_TOOLS.map(t => t.name), ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events']);
+  assert.deepEqual(EVENT_TOOLS.map(t => t.name), ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'export_events', 'prune_events']);
   assert.deepEqual(EVENT_TOOLS.find(t => t.name === 'get_event').inputSchema.required, ['eventId']);
   assert.equal(EVENT_TOOLS.find(t => t.name === 'replay_event').inputSchema.properties.includeWaveform.type, 'boolean');
   assert.equal(EVENT_TOOLS.find(t => t.name === 'save_events').inputSchema.properties.save.default, true);
@@ -1624,6 +1735,16 @@ if (!isMainThread) {
   assert.equal(analysisOptions('get_event_category_trend', {}).interval, 'day');
   assert.equal(analysisOptions('get_event_category_trend', {}).utcOffsetMinutes, 480);
   assert.throws(() => analysisOptions('get_event_category_trend', { interval: 'hour' }), /Invalid/);
+  assert.equal(analysisOptions('get_retention_impact', {}, 2000000000000).cutoffMs, 2000000000000 - 7 * 86400000);
+  assert.equal(analysisOptions('get_retention_impact', { keepDays: 1 }, 2000000000000).cutoffMs, 2000000000000 - 86400000);
+  assert.equal(analysisOptions('get_retention_impact', { before: start, keepDays: 30 }, 2000000000000).cutoffMs, start, 'before wins over keepDays');
+  assert.throws(() => analysisOptions('get_retention_impact', { keepDays: 0 }), /Invalid|positive/);
+  assert.throws(() => analysisOptions('get_retention_impact', { keepDays: -1 }), /Invalid|positive/);
+  assert.throws(() => analysisOptions('get_retention_impact', { before: 'not-a-date' }), /Invalid/);
+  assert.equal(analysisOptions('get_event_review_queue', { from: start, to: start + 1000 }).minConfidence, 0.5);
+  assert.equal(analysisOptions('get_event_review_queue', { from: start, to: start + 1000 }).limit, 20);
+  assert.throws(() => analysisOptions('get_event_review_queue', { from: start, to: start + 1000, minConfidence: 1.5 }), /minConfidence/);
+  assert.throws(() => analysisOptions('get_event_review_queue', { from: start, to: start + 1000, limit: 201 }), /Invalid/);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-analysis-'));
@@ -1643,6 +1764,7 @@ if (!isMainThread) {
       await testRecordingRecovery();
       await testPowerNetworkDigest();
       await testEventCatalog();
+      await testRetentionAndExport();
       testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');
