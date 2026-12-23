@@ -203,6 +203,19 @@ export const ANALYSIS_TOOLS = [
     buckets: integer(2, 500, 48, 'Number of equal buckets the range is split into.'),
     tiltLimitDeg: { type: 'number', exclusiveMinimum: 0, default: 5, description: 'Tilt change or spread above this many degrees counts as a tilt shift.' },
   }),
+  tool('get_event_catalog_summary', 'Aggregate stored events by category or source: per-group count, mean confidence, max PGA, mean duration and mean triggered frames, with unlabeled events grouped as uncategorized.', {
+    ...range,
+    by: { type: 'string', enum: ['category', 'source'], default: 'category', description: 'Event attribute to group stored events by.' },
+  }),
+  tool('get_event_duplicates', 'Find pairs of stored events whose first/last frame-row ranges overlap, indicating the same vibration saved under different detector settings.', {
+    ...range,
+    limit: integer(1, 50, 10, 'Maximum overlapping pairs to return.'),
+  }),
+  tool('get_event_category_trend', 'Stored events per local day or week broken down by category, so how the mix of event types changes over time is visible.', {
+    ...range,
+    interval: { type: 'string', enum: ['day', 'week'], default: 'day' },
+    utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset for day and week boundaries, default Taiwan UTC+8.'),
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -1966,6 +1979,104 @@ function eventTrend(db, o) {
   };
 }
 
+function eventCatalogSummary(db, o) {
+  const attribute = o.by === 'source' ? 'source' : 'category';
+  const empty = { by: o.by, total: 0, labeled: 0, groups: [], level: 'unknown', warnings: ['no_events_table'] };
+  let rows = null;
+  try {
+    rows = db.prepare(`SELECT start_at AS startAt, end_at AS endAt, triggered_frames AS triggeredFrames,
+        max_pga AS maxPga, confidence AS confidence, category AS category, source AS source
+      FROM events WHERE start_at >= ? AND start_at < ? ORDER BY start_at`).all(o.from, o.to);
+  } catch { rows = null; }
+  if (!rows) return { ...empty };
+  if (!rows.length) return { ...empty, warnings: ['no_events'] };
+  const groups = new Map();
+  let labeled = 0;
+  for (const r of rows) {
+    const value = r[attribute];
+    const key = value == null || String(value).trim() === '' ? 'uncategorized' : String(value);
+    if (key !== 'uncategorized') labeled++;
+    const entry = groups.get(key) ?? { key, count: 0, confidenceSum: 0, confidenceCount: 0, maxPga: null, totalDuration: 0, totalTriggered: 0, latestAt: null };
+    groups.set(key, entry);
+    entry.count++;
+    if (r.confidence != null && Number.isFinite(Number(r.confidence))) { entry.confidenceSum += Number(r.confidence); entry.confidenceCount++; }
+    if (r.maxPga != null && Number.isFinite(Number(r.maxPga)) && (entry.maxPga == null || Number(r.maxPga) > entry.maxPga)) entry.maxPga = Number(r.maxPga);
+    if (r.startAt != null && Number.isFinite(Number(r.startAt)) && r.endAt != null && Number.isFinite(Number(r.endAt))) entry.totalDuration += Number(r.endAt) - Number(r.startAt);
+    if (r.triggeredFrames != null && Number.isFinite(Number(r.triggeredFrames))) entry.totalTriggered += Number(r.triggeredFrames);
+    if (r.startAt != null && Number.isFinite(Number(r.startAt)) && (entry.latestAt == null || Number(r.startAt) > entry.latestAt)) entry.latestAt = Number(r.startAt);
+  }
+  const out = [...groups.values()].sort((a, b) => b.count - a.count || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)).map(e => ({
+    key: e.key, count: e.count,
+    meanConfidence: e.confidenceCount ? +(e.confidenceSum / e.confidenceCount).toPrecision(6) : null,
+    maxPga: e.maxPga == null ? null : +e.maxPga.toPrecision(6),
+    meanDurationMs: e.count ? Math.round(e.totalDuration / e.count) : null,
+    meanTriggeredFrames: e.count ? +(e.totalTriggered / e.count).toPrecision(6) : null,
+    latestAt: e.latestAt == null ? null : iso(e.latestAt),
+  }));
+  const warnings = [];
+  if (labeled < rows.length) warnings.push('unlabeled_events');
+  return { by: o.by, total: rows.length, labeled, groups: out, level: warnings.length ? 'warning' : 'ok', warnings };
+}
+
+function eventDuplicates(db, o) {
+  const empty = { duplicatePairs: 0, pairs: [], level: 'unknown', warnings: ['no_events_table'] };
+  let rows = null;
+  try {
+    rows = db.prepare(`SELECT id, start_at AS startAt, first_row_id AS firstRowId, last_row_id AS lastRowId, detector AS detector
+      FROM events WHERE start_at >= ? AND start_at < ? ORDER BY start_at, id`).all(o.from, o.to);
+  } catch { rows = null; }
+  if (!rows) return { ...empty };
+  if (!rows.length) return { ...empty, warnings: ['no_events'] };
+  const usable = rows.filter(r => r.firstRowId != null && r.lastRowId != null && Number.isFinite(Number(r.firstRowId)) && Number.isFinite(Number(r.lastRowId)));
+  const pairs = [];
+  for (let i = 0; i < usable.length; i++) {
+    for (let j = i + 1; j < usable.length; j++) {
+      const overlap = Math.min(Number(usable[i].lastRowId), Number(usable[j].lastRowId)) - Math.max(Number(usable[i].firstRowId), Number(usable[j].firstRowId)) + 1;
+      if (overlap > 0) pairs.push({
+        a: usable[i].id, b: usable[j].id, overlapFrames: overlap,
+        aDetector: usable[i].detector ?? null, bDetector: usable[j].detector ?? null,
+        aStart: iso(Number(usable[i].startAt)), bStart: iso(Number(usable[j].startAt)),
+      });
+    }
+  }
+  if (!pairs.length) return { ...empty, warnings: ['no_overlaps'] };
+  return { duplicatePairs: pairs.length, pairs: pairs.slice(0, o.limit), level: 'warning', warnings: ['duplicate_events'] };
+}
+
+function eventCategoryTrend(db, o) {
+  const empty = { interval: o.interval, utcOffsetMinutes: o.utcOffsetMinutes, total: 0, categories: {}, buckets: [], level: 'unknown', warnings: ['no_events_table'] };
+  let rows = null;
+  try {
+    rows = db.prepare(`SELECT start_at AS startAt, category AS category FROM events WHERE start_at >= ? AND start_at < ? ORDER BY start_at`).all(o.from, o.to);
+  } catch { rows = null; }
+  if (!rows) return { ...empty };
+  if (!rows.length) return { ...empty, warnings: ['no_events'] };
+  const shift = o.utcOffsetMinutes * 60000;
+  const dayStart = ms => Math.floor((ms + shift) / DAY) * DAY - shift;
+  const weekStart = ms => dayStart(ms) - ((new Date(dayStart(ms) + shift).getUTCDay() + 6) % 7) * DAY;
+  const step = o.interval === 'week' ? 7 * DAY : DAY;
+  const map = new Map();
+  const totals = {};
+  let labeled = 0;
+  for (const r of rows) {
+    if (r.startAt == null || !Number.isFinite(Number(r.startAt))) continue;
+    const from = o.interval === 'week' ? weekStart(Number(r.startAt)) : dayStart(Number(r.startAt));
+    const key = r.category == null || String(r.category).trim() === '' ? 'uncategorized' : String(r.category);
+    if (key !== 'uncategorized') labeled++;
+    totals[key] = (totals[key] || 0) + 1;
+    const entry = map.get(from) ?? { from, total: 0, categories: {} };
+    map.set(from, entry);
+    entry.total++;
+    entry.categories[key] = (entry.categories[key] || 0) + 1;
+  }
+  const buckets = [...map.values()].sort((a, b) => a.from - b.from).map(e => ({
+    from: iso(e.from), to: iso(e.from + step), total: e.total, categories: e.categories,
+  }));
+  const warnings = [];
+  if (!labeled) warnings.push('no_category');
+  return { interval: o.interval, utcOffsetMinutes: o.utcOffsetMinutes, total: rows.length, categories: totals, buckets, level: warnings.length ? 'warning' : 'ok', warnings };
+}
+
 // A run ends at a normal reading or when more than one minute of readings is missing.
 function thresholdWindows(readings, threshold, to, limit) {
   const minute = 60000;
@@ -2476,6 +2587,9 @@ export function analyze(db, name, o) {
     case 'get_memory_profile': return { ...bounds, ...memoryProfile(db, o) };
     case 'get_cpu_profile': return { ...bounds, ...cpuProfile(db, o) };
     case 'get_tilt_profile': return { ...bounds, ...tiltProfile(db, o) };
+    case 'get_event_catalog_summary': return { ...bounds, ...eventCatalogSummary(db, o) };
+    case 'get_event_duplicates': return { ...bounds, ...eventDuplicates(db, o) };
+    case 'get_event_category_trend': return { ...bounds, ...eventCategoryTrend(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

@@ -18,7 +18,8 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_latency_profile', 'get_alert_load_forecast', 'get_event_trend',
   'get_recording_segments', 'get_data_recovery', 'get_restart_impact',
   'get_power_profile', 'get_network_profile', 'get_daily_digest',
-  'get_memory_profile', 'get_cpu_profile', 'get_tilt_profile', 'get_daily_report'];
+  'get_memory_profile', 'get_cpu_profile', 'get_tilt_profile',
+  'get_event_catalog_summary', 'get_event_duplicates', 'get_event_category_trend', 'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
 const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
@@ -64,7 +65,7 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 70);
+    assert.equal(new Set(tools).size, 73);
     assert.ok(tools.includes('get_gap_diagnostics'));
     assert.ok(tools.includes('get_performance_diagnostics'));
     const diagnostics = (await tool('get_gap_diagnostics')).structuredContent;
@@ -385,6 +386,76 @@ function testSpectrum() {
     const empty = store.runAnalysis('get_spectrum', { ...range, from: start + 3600000, to: start + 7200000 });
     assert.equal(empty.samples, 0);
     assert.deepEqual(empty.psd, []);
+  } finally { store.close(); }
+}
+
+async function testEventCatalog() {
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  assert.ok(store.enabled, store.reason);
+  try {
+    const inserted = store.insertEvents([
+      { startAt: start + 1000, endAt: start + 3000, lastTriggeredAt: start + 2000, firstRowId: 100, lastRowId: 110, detector: 'det-a', triggeredFrames: 5, maxPga: 10, peakAt: start + 2000, category: 'earthquake', confidence: 0.9, source: 'CWA', notes: null },
+      { startAt: start + 6000, endAt: start + 9000, lastTriggeredAt: start + 7000, firstRowId: 105, lastRowId: 115, detector: 'det-b', triggeredFrames: 4, maxPga: 12, peakAt: start + 7000, category: 'earthquake', confidence: 0.7, source: 'CWA', notes: null },
+      { startAt: start + 2 * 86400000 + 5000, endAt: start + 2 * 86400000 + 8000, lastTriggeredAt: start + 2 * 86400000 + 6000, firstRowId: 200, lastRowId: 205, detector: 'det-a', triggeredFrames: 3, maxPga: 9, peakAt: start + 2 * 86400000 + 6000, category: null, confidence: null, source: null, notes: null },
+      { startAt: start + 2 * 86400000 + 10000, endAt: start + 2 * 86400000 + 12000, lastTriggeredAt: start + 2 * 86400000 + 11000, firstRowId: 300, lastRowId: 305, detector: 'det-c', triggeredFrames: 2, maxPga: 8, peakAt: start + 2 * 86400000 + 11000, category: 'explosion', confidence: 0.5, source: 'local', notes: null },
+    ]);
+    assert.equal(inserted.saved, 4);
+    const [e1, e2] = inserted.events;
+    const rangeAll = { from: start, to: start + 3 * 86400000 };
+
+    const catalog = await store.runAnalysis('get_event_catalog_summary', rangeAll);
+    assert.equal(catalog.total, 4);
+    assert.equal(catalog.labeled, 3);
+    assert.equal(catalog.groups[0].key, 'earthquake');
+    assert.equal(catalog.groups[0].count, 2);
+    assert.equal(catalog.groups[0].meanConfidence, 0.8);
+    assert.equal(catalog.groups[0].maxPga, 12);
+    assert.equal(catalog.groups[0].meanDurationMs, 2500);
+    assert.equal(catalog.groups[0].meanTriggeredFrames, 4.5);
+    assert.equal(catalog.groups[0].latestAt, new Date(start + 6000).toISOString());
+    assert.ok(catalog.groups.some(g => g.key === 'uncategorized' && g.count === 1));
+    assert.ok(catalog.warnings.includes('unlabeled_events'));
+    const bySource = await store.runAnalysis('get_event_catalog_summary', { ...rangeAll, by: 'source' });
+    assert.equal(bySource.groups[0].key, 'CWA');
+    assert.equal(bySource.groups[0].count, 2);
+    assert.ok(bySource.groups.some(g => g.key === 'uncategorized' && g.count === 1));
+
+    const dup = await store.runAnalysis('get_event_duplicates', rangeAll);
+    assert.equal(dup.duplicatePairs, 1);
+    assert.equal(dup.pairs.length, 1);
+    assert.equal(dup.pairs[0].a, e1.eventId);
+    assert.equal(dup.pairs[0].b, e2.eventId);
+    assert.equal(dup.pairs[0].overlapFrames, 6);
+    assert.equal(dup.pairs[0].aDetector, 'det-a');
+    assert.equal(dup.pairs[0].bDetector, 'det-b');
+
+    const trend = await store.runAnalysis('get_event_category_trend', rangeAll);
+    assert.equal(trend.total, 4);
+    assert.equal(trend.buckets.length, 2);
+    assert.equal(trend.buckets[0].total, 2);
+    assert.deepEqual(trend.buckets[0].categories, { earthquake: 2 });
+    assert.equal(trend.buckets[1].total, 2);
+    assert.deepEqual(trend.buckets[1].categories, { uncategorized: 1, explosion: 1 });
+    assert.equal(trend.categories.earthquake, 2);
+    assert.equal(trend.categories.uncategorized, 1);
+    assert.equal(trend.categories.explosion, 1);
+    const weekly = await store.runAnalysis('get_event_category_trend', { ...rangeAll, interval: 'week' });
+    assert.equal(weekly.buckets.length, 1);
+    assert.equal(weekly.buckets[0].total, 4);
+
+    const emptyRange = { from: start + 30 * 86400000, to: start + 31 * 86400000 };
+    const noCatalog = await store.runAnalysis('get_event_catalog_summary', emptyRange);
+    assert.equal(noCatalog.total, 0);
+    assert.deepEqual(noCatalog.groups, []);
+    assert.ok(noCatalog.warnings.includes('no_events'));
+    const noDup = await store.runAnalysis('get_event_duplicates', emptyRange);
+    assert.equal(noDup.duplicatePairs, 0);
+    assert.deepEqual(noDup.pairs, []);
+    assert.ok(noDup.warnings.includes('no_events'));
+    const noTrend = await store.runAnalysis('get_event_category_trend', emptyRange);
+    assert.equal(noTrend.total, 0);
+    assert.deepEqual(noTrend.buckets, []);
+    assert.ok(noTrend.warnings.includes('no_events'));
   } finally { store.close(); }
 }
 
@@ -1546,6 +1617,13 @@ if (!isMainThread) {
   assert.equal(analysisOptions('get_tilt_profile', {}).tiltLimitDeg, 5);
   assert.throws(() => analysisOptions('get_tilt_profile', { tiltLimitDeg: 0 }), /Invalid/);
   assert.equal(analysisOptions('get_daily_report', {}, start + 1000).from, start);
+  assert.equal(analysisOptions('get_event_catalog_summary', {}).by, 'category');
+  assert.throws(() => analysisOptions('get_event_catalog_summary', { by: 'detector' }), /Invalid/);
+  assert.equal(analysisOptions('get_event_duplicates', {}).limit, 10);
+  assert.throws(() => analysisOptions('get_event_duplicates', { limit: 51 }), /Invalid/);
+  assert.equal(analysisOptions('get_event_category_trend', {}).interval, 'day');
+  assert.equal(analysisOptions('get_event_category_trend', {}).utcOffsetMinutes, 480);
+  assert.throws(() => analysisOptions('get_event_category_trend', { interval: 'hour' }), /Invalid/);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-analysis-'));
@@ -1564,6 +1642,7 @@ if (!isMainThread) {
       await testOpsTrends();
       await testRecordingRecovery();
       await testPowerNetworkDigest();
+      await testEventCatalog();
       testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');

@@ -292,11 +292,14 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_memory_profile` | 查看可用堆積記憶體、變化速率與低記憶體區段 |
 | `get_cpu_profile` | 查看各核心負載、忙碌次數與任務數 |
 | `get_tilt_profile` | 查看重力向量、傾角變化與裝置回報的調平比例 |
+| `get_event_catalog_summary` | 已存事件依分類或來源彙總：每組筆數、平均信心度、峰值 PGA、平均持續時間與平均觸發幀數，無標籤者歸 `uncategorized` |
+| `get_event_duplicates` | 已存事件中幀列範圍重疊的配對：同一振動被不同偵測設定各存一次的線索，附重疊幀數與雙方偵測設定 |
+| `get_event_category_trend` | 已存事件按當地日或週分組的分類明細：每時段各分類筆數，附整體分類總數 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-38 個歷史分析工具中，多數可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+41 個歷史分析工具中，多數可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列號。以相同參數重掃同一時段會沿用既有事件，改用不同門檻則會另存一筆。`list_events` 可用 `from`（含）、`to`（不含）依事件開始時間篩選，也可用 `minPga` 只列峰值達門檻的候選；回傳的 `total` 與 `filters` 都反映套用後的條件。`replay_event`、`export_event` 與 `get_event_similarity` 只讀取列號在 `first_row_id` 到 `last_row_id` 之間、且接收時間落在 `[start, end)` 的幀。這樣能區分同一毫秒的多筆資料，也能排除清空後重用列號、時間在事件外的新幀。保留期清掉舊幀後事件仍在，回放會標示 `historyStatus` 為 `partial` 或 `missing`，並附 `retainedFrames` 和 `expectedFrames`。
 
@@ -353,6 +356,9 @@ SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列
 | 裝置時鐘是不是一天比一天慢 | `get_latency_profile` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":24}` |
 | 這個門檻加 30 秒冷卻一天會叫幾次 | `get_alert_load_forecast` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","threshold":8,"cooldownMs":30000}` |
 | 這週事件是不是變多了 | `get_event_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","interval":"day"}` |
+| 已存事件大多被標成哪一類 | `get_event_catalog_summary` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","by":"category"}` |
+| 有沒有同一段振動被存了兩次 | `get_event_duplicates` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00"}` |
+| 這幾天事件分類有沒有變化 | `get_event_category_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","interval":"day"}` |
 | 產生 SeedLink 客戶端要的測站中繼資料 | `export_stationxml` | `{"path":"G:/tmp/ES.686D0.xml"}` |
 
 **時間與估計值**
@@ -494,6 +500,14 @@ webhook 只在設定 `webhookUrl` 時才會連外，其他情況這個伺服器�
 `get_alert_load_forecast` 用歷史資料回答「這個門檻加這個冷卻，一天會叫幾次」。它取出 `pga >= threshold` 的有效幀，依 `recv_at` 順序模擬 `cooldownMs` 冷卻：距離上一次警報不到冷卻時間的觸發算 `suppressed`，其餘算 `alerts`。回傳 `triggeredSharePct`（觸發幀占全部有效幀）、`alertsPerDay`、警報間隔的平均與中位數，以及依 `utcOffsetMinutes`（預設 480）分日的 `days` 明細。與 `get_adaptive_threshold` 的分工：那支建議門檻，這支評估門檻加上冷卻後的實際負載。超過 20,000 個觸發幀時只計前 20,000 個並回報 `truncated_scan`；區間不到一天時 `alertsPerDay` 只是外推，會回報 `short_span`。
 
 `get_event_trend` 讀 `events` 表，按 `interval`（`day` 或 `week`，邊界依 `utcOffsetMinutes` 預設 480）分組，每組給事件數、峰值 PGA、平均持續時間與平均觸發幀數，另附 `total`、`eventsPerDay` 與 `busiest`（事件最多的那一組）。它看的是「已存事件」的發生率，不是所有振動：只有被 `save_alert` 或 `set_alert_rule` 自動捕捉存下來的候選才會計入。事件表不存在或區間內沒有事件時回傳空結果與 `no_events_table`／`no_events`，少於三筆時回報 `few_events`。
+
+**事件目錄與屬性分析**
+
+`get_event_catalog_summary` 讀 `events` 表，依 `by`（`category` 預設或 `source`）分組已存事件，每組給 `key`、`count`、`meanConfidence`、`maxPga`、`meanDurationMs`、`meanTriggeredFrames` 與 `latestAt`，依 `count` 降序排列；沒有該屬性標記的事件歸入 `key: "uncategorized"`。整體附 `total` 與 `labeled`（有該屬性標記的事件數）。有未標記事件時回報 `unlabeled_events` 且 `level: warning`；區間內沒有事件或事件表不存在時回傳空結果與 `no_events`／`no_events_table`。
+
+`get_event_duplicates` 找出 `first_row_id`..`last_row_id` 幀列範圍重疊的已存事件對：重疊幀數為 `min(last_row_id) − max(first_row_id) + 1`，須大於 0 才計入。回報 `pairs`（`a`／`b` 事件 ID、`overlapFrames`、雙方 `detector` 與開始時間）、`duplicatePairs` 總數，`limit`（預設 10）限制回傳配對數。這是同一振動被不同偵測設定各存一次的線索，不代表兩筆都是真實獨立事件；幀列欄位為 `null` 的事件不參與比對。無重疊時回報 `no_overlaps`，無事件時回報 `no_events`。
+
+`get_event_category_trend` 依 `interval`（`day` 預設或 `week`，週以週一為起點）與 `utcOffsetMinutes`（預設 480）分組，統計每個時段內各分類的事件數：`buckets` 每項含 `from`、`to`、`total` 與 `categories`（分類→筆數），`category` 為 `null` 的事件計入 `uncategorized`；整體附 `total` 與 `categories` 總計。所有事件都無分類標記時回報 `no_category`；無事件或事件表不存在時回傳空結果與 `no_events`／`no_events_table`。這三個工具只讀 `events` 表，不讀波形與身分資料。
 
 **錄製連續性與恢復**
 
