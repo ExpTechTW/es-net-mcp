@@ -257,8 +257,8 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_health_report` | 結合狀態歷史與資料品質，回傳 `level`、`warnings` 及判定依據 |
 | `get_noise_baseline` | 估計背景 PGA 與三軸合成 RMS 的分布，可用 `maxPga` 排除大幅振動 |
 | `detect_events` | 以 PGA 或 STA/LTA 找出振動候選事件，依峰值排序並合併鄰近觸發幀 |
-| `save_events` | 用 `detect_events` 的參數掃描一次並把候選存進 SQLite；同一組偵測設定重跑不會重複存（`save:false` 只試算）。存下的事件有 id，重啟後仍在 |
-| `list_events` | 列出已存事件，預設依開始時間新到舊。可依事件開始時間 `from`（含）／`to`（不含）與 `minPga` 篩選；`limit` 最多 500，另有 `offset`、`hasMore`、`nextOffset` |
+| `save_events` | 用 `detect_events` 的參數掃描一次並把候選存進 SQLite；同一組偵測設定重跑不會重複存（`save:false` 只試算）。存下的事件有 id，重啟後仍在；可額外帶 `category`、`confidence`、`source` 與 `notes` 做分類與標記 |
+| `list_events` | 列出已存事件，預設依開始時間新到舊。可依事件開始時間 `from`（含）／`to`（不含）、`minPga`、分類 `category` 與來源 `source` 篩選；`limit` 最多 500，另有 `offset`、`hasMore`、`nextOffset` |
 | `get_event` | 查看已存事件的偵測設定、起訖時間、最後觸發時間、峰值時間、幀列範圍與觸發幀數 |
 | `replay_event` | 回放首末觸發列之間且接收時間在事件內的幀，可帶波形。部分或全部幀已過保留期時回報 `partial` 或 `missing` |
 | `export_event` | 把單一事件寫成檔案：**miniSEED**（三軸波形，給 ObsPy／SeisComP）、CSV 或 JSONL；用的是事件的幀列範圍，所以內容與 `replay_event` 一致 |
@@ -301,6 +301,8 @@ oled_sleep=1&buzz1=2&buzz2=4
 SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列號。以相同參數重掃同一時段會沿用既有事件，改用不同門檻則會另存一筆。`list_events` 可用 `from`（含）、`to`（不含）依事件開始時間篩選，也可用 `minPga` 只列峰值達門檻的候選；回傳的 `total` 與 `filters` 都反映套用後的條件。`replay_event`、`export_event` 與 `get_event_similarity` 只讀取列號在 `first_row_id` 到 `last_row_id` 之間、且接收時間落在 `[start, end)` 的幀。這樣能區分同一毫秒的多筆資料，也能排除清空後重用列號、時間在事件外的新幀。保留期清掉舊幀後事件仍在，回放會標示 `historyStatus` 為 `partial` 或 `missing`，並附 `retainedFrames` 和 `expectedFrames`。
 
 回放與 JSONL 的 `id` 是 SQLite 列號，`frameId` 是裝置幀號。自 1.22.1 起，事件 CSV 的 `frameId` 也使用裝置幀號。幀號 `0` 會保留，裝置未提供幀號時 CSV 留空，回放與 JSONL 則為 `null`。miniSEED 的 `channels` 回傳值包含檔頭中的位置碼，例如 `ES.ESNET.00.SNZ`。
+
+事件可自 1.22.2 起標記屬性：`save_events` 接受 `category`、`confidence`（0–1）、`source` 與 `notes`，存下的事件與 `get_event` 一起回傳；`list_events` 的 `filters` 欄位會回傳實際套用的 `from`／`to`／`minPga`。
 
 `export_event` 用同一個列範圍把事件寫成檔案：`mseed`（預設，4096-byte records、預設 50 Hz，可直接進 ObsPy／SeisComP）、`csv`（每幀一列摘要）或 `jsonl`（`includeWaveform: true` 時帶原始波形，否則只有摘要）。未指定 `path` 時寫到系統暫存目錄的 `es-net-event-<id>-<毫秒時間戳>.<格式>`，開檔用獨佔模式，所以既有檔案不會被覆蓋。事件被保留期清掉一部分時，匯出仍會成功，並在 `historyStatus` 標示實際匯出的完整度；幀若已被清光，會回報 `rows: 0`、`empty: true`、`path: null`，也不留下 0 位元組的空檔（空檔會被 ObsPy 之類的工具當成有效錄製）。`prune_events` 只刪事件紀錄（`before`／`keepDays`／`eventIds`），幀與狀態列不受影響，刪除前不會自動備份。
 

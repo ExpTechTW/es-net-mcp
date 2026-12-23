@@ -377,6 +377,13 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       if (!statusColumns.has(name)) db.exec(`ALTER TABLE status_log ADD COLUMN ${name} ${type}`);
     }
 
+    // 1.22.2 added event attributes after the first release; append them when
+    // missing. sqlite has no ADD COLUMN IF NOT EXISTS, so check table_info first.
+    const eventColumns = new Set(db.prepare("PRAGMA table_info(events)").all().map((c) => c.name));
+    for (const [name, type] of [["category", "TEXT"], ["confidence", "REAL"], ["source", "TEXT"], ["notes", "TEXT"]]) {
+      if (!eventColumns.has(name)) db.exec(`ALTER TABLE events ADD COLUMN ${name} ${type}`);
+    }
+
     const stInsertFrame = db.prepare(`INSERT INTO frames
       (ts, recv_at, frame_id, n, intensity, a, pga, rms_x, rms_y, rms_z, pk_x, pk_y, pk_z, online, err, wav)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
@@ -390,8 +397,8 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
     const stInsertGap = db.prepare('INSERT INTO gap_log(at_ms,kind,missing_ids,details) VALUES (?,?,?,?)');
     const stInsertEvent = db.prepare(`INSERT INTO events
       (start_at, end_at, last_triggered_at, first_row_id, last_row_id, detector, triggered_frames,
-       max_pga, peak_at, max_intensity, max_ratio, saved_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
+       max_pga, peak_at, max_intensity, max_ratio, saved_at, category, confidence, source, notes)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
     const stEventIdentity = db.prepare('SELECT * FROM events WHERE first_row_id = ? AND last_row_id = ? AND detector = ?');
     const stEventById = db.prepare('SELECT * FROM events WHERE id = ?');
     const stEventReplay = db.prepare(`SELECT ${summaryColumns} FROM frames
@@ -668,6 +675,10 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
         maxIntensity: row.max_intensity,
         ...(row.max_ratio == null ? {} : { maxRatio: row.max_ratio }),
         savedAt: new Date(row.saved_at).toISOString(),
+        category: row.category ?? null,
+        confidence: row.confidence ?? null,
+        source: row.source ?? null,
+        notes: row.notes ?? null,
       };
     };
 
@@ -685,6 +696,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
             r.startAt, r.endAt, r.lastTriggeredAt ?? r.startAt, r.firstRowId, r.lastRowId, r.detector,
             r.triggeredFrames, r.maxPga, r.peakAt, r.maxIntensity ?? null,
             r.maxRatio ?? null, savedAt,
+            r.category ?? null, r.confidence ?? null, r.source ?? null, r.notes ?? null,
           );
           saved++;
           events.push(mapEventRow(stEventById.get(info.lastInsertRowid)));
@@ -697,7 +709,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       return { saved, existing, events };
     };
 
-    const listEvents = ({ limit = 50, offset = 0, order = 'desc', fromMs = null, toMs = null, minPga = null } = {}) => {
+    const listEvents = ({ limit = 50, offset = 0, order = 'desc', fromMs = null, toMs = null, minPga = null, category = null, source = null } = {}) => {
       flush();
       const lim = Math.min(Math.max(Number(limit) || 50, 1), 500);
       const off = Math.max(Number(offset) || 0, 0);
@@ -706,6 +718,8 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       if (fromMs != null) { conditions.push('start_at >= ?'); params.push(Number(fromMs)); }
       if (toMs != null) { conditions.push('start_at < ?'); params.push(Number(toMs)); }
       if (minPga != null) { conditions.push('max_pga >= ?'); params.push(Number(minPga)); }
+      if (category != null) { conditions.push('category = ?'); params.push(category); }
+      if (source != null) { conditions.push('source = ?'); params.push(source); }
       const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
       const total = Number(db.prepare(`SELECT COUNT(*) AS c FROM events ${where}`).get(...params).c || 0);
       const rows = db.prepare(`SELECT * FROM events ${where} ORDER BY start_at ${asc ? 'ASC' : 'DESC'}, id ${asc ? 'ASC' : 'DESC'} LIMIT ? OFFSET ?`)
@@ -719,6 +733,8 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
           from: fromMs == null ? null : new Date(Number(fromMs)).toISOString(),
           to: toMs == null ? null : new Date(Number(toMs)).toISOString(),
           minPga: minPga == null ? null : Number(minPga),
+          category: category ?? null,
+          source: source ?? null,
         },
         hasMore, nextOffset: hasMore ? off + lim : null,
         events: page.map(mapEventRow),

@@ -33,6 +33,10 @@ export const EVENT_TOOLS = [
       properties: {
         ...detectSchema.properties,
         save: { type: 'boolean', default: true, description: 'false = report what would be saved without writing.' },
+        category: { type: 'string', description: 'Event category label, e.g. earthquake, construction, traffic.' },
+        confidence: { type: 'number', minimum: 0, maximum: 1, description: 'Classification confidence from 0 to 1.' },
+        source: { type: 'string', description: 'Who or what classified the event, e.g. automatic, analyst, CWA.' },
+        notes: { type: 'string', description: 'Free-form notes about the event.' },
       },
     },
   },
@@ -43,6 +47,8 @@ export const EVENT_TOOLS = [
     from: { type: ['string', 'integer'], description: 'Inclusive event start: ISO with zone or epoch ms. Omit for no lower bound.' },
     to: { type: ['string', 'integer'], description: 'Exclusive event start: ISO with zone or epoch ms. Omit for no upper bound.' },
     minPga: { type: 'number', exclusiveMinimum: 0, description: 'Only candidates whose peak PGA is at least this value.' },
+    category: { type: 'string', description: 'Only events with this category.' },
+    source: { type: 'string', description: 'Only events with this source.' },
   }),
   tool('get_event', 'Get one saved vibration candidate with the detector settings that produced it.', { eventId }, ['eventId']),
   tool('replay_event', 'Read the frames of one saved candidate from the first trigger through the last, in receive order.', {
@@ -74,7 +80,7 @@ function detectorKey(detection) {
 export async function saveEvents(store, args = {}) {
   // "save" belongs to this tool, not to the detector, so it never reaches
   // analysisOptions (which rejects keys the detect_events schema does not know).
-  const { save, ...detectArgs } = args;
+  const { save, category, confidence, source, notes, ...detectArgs } = args;
   const detection = await store.runAnalysis('detect_events', { ...detectArgs, eventRowIds: true });
   const detector = detectorKey(detection);
   const candidates = detection.events || [];
@@ -91,6 +97,10 @@ export async function saveEvents(store, args = {}) {
     peakAt: candidate.peakAt,
     maxIntensity: candidate.maxIntensity ?? null,
     maxRatio: candidate.maxRatio ?? null,
+    category: category ?? null,
+    confidence: confidence ?? null,
+    source: source ?? null,
+    notes: notes ?? null,
   }));
   const written = store.insertEvents(records);
   return {
@@ -122,7 +132,7 @@ export function listEvents(store, args = {}) {
     minPga = Number(args.minPga);
     if (!Number.isFinite(minPga) || minPga < 0) throw new Error('minPga must be a non-negative number');
   }
-  return store.listEvents({ limit: args.limit, offset: args.offset, order: args.order, fromMs, toMs, minPga });
+  return store.listEvents({ limit: args.limit, offset: args.offset, order: args.order, fromMs, toMs, minPga, category: args.category, source: args.source });
 }
 
 export function getEvent(store, args = {}) {

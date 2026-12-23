@@ -101,6 +101,8 @@ export function validateArgs(schema, args) {
     if (typeof value === "number") {
       if (rule.minimum !== undefined && value < rule.minimum) throw new Error(`${key} must be >= ${rule.minimum}`);
       if (rule.maximum !== undefined && value > rule.maximum) throw new Error(`${key} must be <= ${rule.maximum}`);
+      if (rule.exclusiveMinimum !== undefined && value <= rule.exclusiveMinimum) throw new Error(`${key} must be > ${rule.exclusiveMinimum}`);
+      if (rule.exclusiveMaximum !== undefined && value >= rule.exclusiveMaximum) throw new Error(`${key} must be < ${rule.exclusiveMaximum}`);
     }
     if (Array.isArray(value) && rule.items && rule.items.type) {
       const itemTypes = Array.isArray(rule.items.type) ? rule.items.type : [rule.items.type];

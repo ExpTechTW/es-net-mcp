@@ -196,6 +196,18 @@ assert.equal(twice.saved, 0, "the same rows with the same detector are not saved
 assert.equal(twice.existing, 1);
 assert.equal(twice.events[0].eventId, saved.eventId, "the existing event is reported back");
 
+const annotated = store.insertEvents([{
+  ...eventBounds, detector: JSON.stringify({ kind: "vibration_candidate", method: "pga", threshold: 12 }),
+  triggeredFrames: 2, maxPga: 12, peakAt: new Date(BASE + 1000).toISOString(),
+  maxIntensity: 4.5, maxRatio: null,
+  category: "construction", confidence: 0.9, source: "analyst", notes: "jackhammer nearby",
+}]);
+assert.equal(annotated.saved, 1, "attributes are stored with a new event");
+assert.equal(annotated.events[0].category, "construction");
+assert.equal(annotated.events[0].confidence, 0.9);
+assert.equal(annotated.events[0].source, "analyst");
+assert.equal(annotated.events[0].notes, "jackhammer nearby");
+
 // Same rows, different detector settings: a different claim about the data, so a
 // separate record that keeps both interpretations addressable.
 const stricter = store.insertEvents([{
@@ -211,11 +223,23 @@ assert.equal(page1.hasMore, true);
 assert.equal(page1.nextOffset, 1);
 const page2 = store.listEvents({ limit: 1, offset: page1.nextOffset });
 assert.equal(page2.count, 1);
-assert.equal(page2.hasMore, false, "two events total, so the second page ends the list");
+assert.equal(page2.hasMore, true, "three events total, so the second page does not end the list");
+const page3 = store.listEvents({ limit: 1, offset: page2.nextOffset });
+assert.equal(page3.count, 1);
+assert.equal(page3.hasMore, false, "three events total, so the third page ends the list");
 const ascending = store.listEvents({ order: "asc" });
 assert.equal(ascending.order, "asc");
-assert.equal(ascending.events.length, 2);
-assert.equal(ascending.total, 2, "the list reports the whole table, not just the page");
+assert.equal(ascending.events.length, 3);
+assert.equal(ascending.total, 3, "the list reports the whole table, not just the page");
+const byCategory = store.listEvents({ category: "construction" });
+assert.equal(byCategory.total, 1, "category filter returns only matching events");
+assert.equal(byCategory.events[0].category, "construction");
+assert.equal(byCategory.filters.category, "construction");
+const bySource = store.listEvents({ source: "analyst" });
+assert.equal(bySource.total, 1, "source filter returns only matching events");
+assert.equal(bySource.events[0].source, "analyst");
+const byCategoryNone = store.listEvents({ category: "earthquake" });
+assert.equal(byCategoryNone.total, 0, "no events match an unused category");
 
 assert.equal(store.getEvent({ eventId: 999999 }), null, "a missing id is null, not a throw at the store level");
 const detail = store.getEvent({ eventId: saved.eventId });
@@ -239,7 +263,7 @@ assert.deepEqual(ids, [...ids].sort((a, b) => a - b), "frames come back in recei
 
 // Pruning candidates is separate from pruning frames: the row range is untouched.
 assert.equal(store.pruneEvents({ beforeMs: 0 }).removed, 0, "nothing is older than the beginning of time");
-assert.equal(store.pruneEvents({ beforeMs: Date.now() + 86400000 }).removed, 2, "a future cutoff removes every candidate");
+assert.equal(store.pruneEvents({ beforeMs: Date.now() + 86400000 }).removed, 3, "a future cutoff removes every candidate");
 assert.equal(store.listEvents({}).total, 0, "the table is empty afterwards");
 assert.equal(store.stats().frames, 3, "pruning candidates leaves the frames alone");
 
@@ -277,7 +301,7 @@ try {
   const filtered = candidates.listEvents({ fromMs: scan.from, toMs: scan.to, minPga: 15 });
   assert.equal(filtered.total, 1, 'list_events filters by start window and peak PGA');
   assert.equal(filtered.events[0].eventId, eventId);
-  assert.deepEqual(filtered.filters, { from: new Date(scan.from).toISOString(), to: new Date(scan.to).toISOString(), minPga: 15 });
+  assert.deepEqual(filtered.filters, { from: new Date(scan.from).toISOString(), to: new Date(scan.to).toISOString(), minPga: 15, category: null, source: null });
   assert.equal(candidates.listEvents({ fromMs: scan.to }).total, 0, 'from is inclusive, so an event starting before it is excluded');
   assert.equal(candidates.listEvents({ toMs: scan.from }).total, 0, 'to is exclusive, so an event starting at it is excluded');
   assert.equal(candidates.listEvents({ minPga: 16 }).total, 0);

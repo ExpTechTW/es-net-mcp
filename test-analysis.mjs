@@ -146,10 +146,24 @@ async function exerciseServer(file) {
       const strong = (await tool('list_events', { minPga: 15 })).structuredContent;
       assert.equal(strong.total, 1, 'minPga keeps only the strongest candidate');
       assert.equal(strong.events[0].maxPga, 20);
-      assert.deepEqual(strong.filters, { from: null, to: null, minPga: 15 });
+      assert.deepEqual(strong.filters, { from: null, to: null, minPga: 15, category: null, source: null });
       const future = (await tool('list_events', { from: start + 30 * 86400000 })).structuredContent;
       assert.equal(future.total, 0);
       assert.equal(future.count, 0);
+      const attributed = await tool('save_events', { ...range, threshold: 9, category: 'earthquake', confidence: 0.88, source: 'CWA', notes: 'felt report match' });
+      assert.ok(!attributed.isError, attributed.content[0].text);
+      assert.equal(attributed.structuredContent.saved, 2, 'attributes are stored with the events');
+      for (const attributedEvent of attributed.structuredContent.events) {
+        assert.equal(attributedEvent.category, 'earthquake');
+        assert.equal(attributedEvent.confidence, 0.88);
+        assert.equal(attributedEvent.source, 'CWA');
+        assert.equal(attributedEvent.notes, 'felt report match');
+        const fetched = (await tool('get_event', { eventId: attributedEvent.eventId })).structuredContent;
+        assert.equal(fetched.category, 'earthquake');
+        assert.equal(fetched.confidence, 0.88);
+        assert.equal(fetched.source, 'CWA');
+        assert.equal(fetched.notes, 'felt report match');
+      }
       const badRange = await tool('list_events', { from: start + 60000, to: start });
       assert.equal(badRange.isError, true, 'a reversed event window is rejected');
       // Candidates are saved strongest first, so event 1 is the lone 20 and
@@ -213,10 +227,10 @@ async function exerciseServer(file) {
       // saved candidates survive until they are really asked for.
       const gone = (await tool('prune_events', { eventIds: [999999] })).structuredContent;
       assert.equal(gone.removed, 0);
-      assert.equal((await tool('list_events', {})).structuredContent.total, 2);
+      assert.equal((await tool('list_events', {})).structuredContent.total, 4, 'two candidates per detector setting');
       assert.equal((await tool('prune_events', { before: '2000-01-01' })).structuredContent.removed, 0);
       assert.equal((await tool('prune_events', { eventIds: [one.eventId] })).structuredContent.removed, 1);
-      assert.equal((await tool('list_events', {})).structuredContent.total, 1);
+      assert.equal((await tool('list_events', {})).structuredContent.total, 3);
       assert.equal((await tool('get_event', { eventId: one.eventId })).isError, true, 'a pruned candidate is gone');
     }
   } finally { await server.terminate(); }
