@@ -238,6 +238,22 @@ export const ANALYSIS_TOOLS = [
     margin: { type: 'number', exclusiveMinimum: 0, default: 2, description: 'Multiplier applied to the quantile to leave headroom above the measured noise.' },
     maxPga: { type: 'number', exclusiveMinimum: 0, description: 'Exclude frames with PGA above this value, so one large event does not define the background.' },
   }),
+  tool('get_spectrogram', 'Per-window spectrum energy grid (spectrogram / waterfall data): each equal window contributes one row of absolute energy per equal frequency band.', {
+    ...range, ...cadence,
+    windows: integer(2, 96, 24, 'Number of equal time windows the range is split into.'),
+    bins: integer(4, 64, 16, 'Number of equal frequency bands from 0 Hz up to highHz.'),
+    axis: { type: 'string', enum: ['vector', 'x', 'y', 'z'], default: 'vector', description: 'vector sums the three axis spectra.' },
+    maxHz: { type: 'number', exclusiveMinimum: 0, description: 'Highest frequency in Hz; defaults to min(25, Nyquist).' },
+  }),
+  tool('get_pga_histogram', 'Logarithmically-spaced histogram of frame PGA values in the range.', {
+    ...range,
+    bins: integer(4, 64, 20, 'Number of bands.'),
+    maxPga: { type: 'number', exclusiveMinimum: 0, description: 'Exclude frames with PGA above this value.' },
+  }),
+  tool('get_activity_heatmap', 'Day-by-hour activity heatmap: frames and peak PGA per local day and hour of day.', {
+    ...range,
+    utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset for the day and hour boundaries, default Taiwan UTC+8.'),
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -1880,6 +1896,119 @@ function thresholdDrift(db, o) {
   return { windows: o.windows, stepMs, quantile: o.quantile, margin: o.margin, entries, first, last, changePct, changePerDay, warnings, level };
 }
 
+function spectrogram(db, o) {
+  const { stepMs, spans } = windowSpans(o, o.windows);
+  const rows = [];
+  let analysed = 0;
+  let minFs = null, maxFs = null;
+  for (const span of spans) {
+    const w = readWaveform(db, { ...o, from: span.from, to: span.to, windowMs: span.to - span.from });
+    if (!w.frames || w.x.length < 8) {
+      rows.push({ span, psd: null, df: null });
+      continue;
+    }
+    const axes = o.axis === 'vector' ? ['x', 'y', 'z'] : [o.axis];
+    let full = null;
+    for (const a of axes) {
+      const s = powerSpectrum(w[a], w.sampleRateHz);
+      if (!full) full = { psd: s.psd, df: s.df };
+      else for (let k = 0; k < full.psd.length; k++) full.psd[k] += s.psd[k];
+    }
+    analysed++;
+    minFs = minFs == null ? w.sampleRateHz : Math.min(minFs, w.sampleRateHz);
+    maxFs = maxFs == null ? w.sampleRateHz : Math.max(maxFs, w.sampleRateHz);
+    rows.push({ span, psd: full.psd, df: full.df });
+  }
+  // One shared frequency axis for every row: the lowest sample rate in the
+  // range caps highHz, so band edges stay comparable when the rate changes.
+  const highHz = minFs == null ? null : Math.min(o.maxHz ?? 25, minFs / 2);
+  const grid = rows.map(r => {
+    if (!r.psd) return { from: iso(r.span.from), to: iso(r.span.to), missing: true, bands: [], totalEnergy: null };
+    const bands = new Array(o.bins).fill(0);
+    if (highHz > 0) {
+      for (let k = 1; k < r.psd.length; k++) {
+        if (k * r.df >= highHz) break;
+        const idx = Math.min(o.bins - 1, Math.floor((k * r.df / highHz) * o.bins));
+        bands[idx] += r.psd[k] * r.df;
+      }
+    }
+    return { from: iso(r.span.from), to: iso(r.span.to), missing: false,
+      bands: bands.map(v => +v.toPrecision(6)), totalEnergy: +bands.reduce((s, v) => s + v, 0).toPrecision(6) };
+  });
+  const warnings = [];
+  if (!analysed) warnings.push('no_waveform');
+  else {
+    if (analysed < spans.length) warnings.push('windows_without_waveform');
+    if (maxFs > minFs) warnings.push('sample_rate_changed');
+  }
+  return {
+    windows: o.windows, bins: o.bins, stepMs, axis: o.axis,
+    highHz: highHz == null ? null : +highHz.toPrecision(6),
+    binHz: highHz == null || !highHz ? null : +(highHz / o.bins).toPrecision(6),
+    sampleRateHz: minFs == null ? null : +minFs.toPrecision(6),
+    analysed, grid, warnings, level: warnings.length ? 'warning' : 'ok',
+  };
+}
+
+function pgaHistogram(db, o) {
+  const filter = o.maxPga !== undefined ? ' AND pga <= ?' : '';
+  const filterParams = o.maxPga !== undefined ? [o.maxPga] : [];
+  // Aggregate in SQLite: a long range must not load every PGA into memory.
+  const agg = db.prepare(`SELECT COUNT(*) AS frames, MIN(pga) AS minPga, MAX(pga) AS maxPga
+    FROM frames WHERE ${windowSql} AND ${valid}${filter}`).get(o.from, o.to, ...filterParams);
+  if (!agg.frames) {
+    return { frames: 0, bins: [], min: null, max: null, warnings: ['no_frames'], level: 'unknown' };
+  }
+  const actualMin = agg.minPga, actualMax = agg.maxPga;
+  // Log-spaced bins need a positive low edge; zero-PGA frames fall in bin 0.
+  const lo = actualMin > 0 ? actualMin : actualMax > 0 ? actualMax / 1000 : 1e-9;
+  const hi = actualMax > lo ? actualMax : lo * 1.001;
+  const edges = Array.from({ length: o.bins + 1 }, (_, i) => i === o.bins ? hi : lo * Math.pow(hi / lo, i / o.bins));
+  // Placeholder order follows the SQL text: CASE edges, then the window, then the filter.
+  const cases = [], params = [];
+  for (let i = 0; i < o.bins - 1; i++) { cases.push(`WHEN pga <= ? THEN ${i}`); params.push(edges[i + 1]); }
+  const grouped = db.prepare(`SELECT CASE ${cases.join(' ')} ELSE ${o.bins - 1} END AS b, COUNT(*) AS c
+    FROM frames WHERE ${windowSql} AND ${valid}${filter} GROUP BY b`).all(...params, o.from, o.to, ...filterParams);
+  const bins = edges.slice(0, o.bins).map((low, i) => ({ low, high: edges[i + 1], count: 0, pct: 0 }));
+  for (const r of grouped) bins[r.b].count = Number(r.c);
+  for (const b of bins) b.pct = +(100 * b.count / Number(agg.frames)).toFixed(2);
+  return { frames: Number(agg.frames), bins, min: actualMin, max: actualMax, warnings: [], level: 'ok' };
+}
+
+function activityHeatmap(db, o) {
+  const shift = o.utcOffsetMinutes * 60000;
+  // Aggregate per local day/hour cell in SQLite; only grouped rows come back.
+  const grouped = db.prepare(`SELECT CAST((recv_at + ?) / 86400000 AS INTEGER) AS d,
+      CAST((recv_at + ?) / 3600000 AS INTEGER) AS hb, COUNT(*) AS c, MAX(pga) AS maxPga
+    FROM frames WHERE ${windowSql} AND ${valid} GROUP BY d, hb`).all(shift, shift, o.from, o.to);
+  const startDay = Math.floor((o.from + shift) / DAY);
+  const endDay = Math.floor((o.to - 1 + shift) / DAY);
+  const days = [];
+  for (let d = startDay; d <= endDay; d++) {
+    const hours = Array.from({ length: 24 }, (_, hour) => ({ hour, count: 0, maxPga: null }));
+    days.push({ date: iso(d * DAY).slice(0, 10), total: 0, hours });
+  }
+  for (const r of grouped) {
+    const dayEntry = days[r.d - startDay];
+    if (!dayEntry) continue;
+    const cell = dayEntry.hours[r.hb - r.d * 24];
+    if (!cell) continue;
+    cell.count = Number(r.c);
+    cell.maxPga = r.maxPga;
+    dayEntry.total += Number(r.c);
+  }
+  let peak = null;
+  for (const day of days) {
+    for (const cell of day.hours) {
+      if (cell.count > 0 && (!peak || cell.count > peak.count)) peak = { date: day.date, hour: cell.hour, count: cell.count, maxPga: cell.maxPga };
+    }
+  }
+  const warnings = [];
+  if (!grouped.length) warnings.push('no_frames');
+  if (days.length > 92) warnings.push('many_days');
+  return { utcOffsetMinutes: o.utcOffsetMinutes, days, peak, warnings, level: grouped.length ? 'ok' : 'unknown' };
+}
+
 function recordingSegments(db, o) {
   const rows = db.prepare(`SELECT recv_at, n, pga FROM frames
     WHERE ${windowSql} AND ${valid} ORDER BY recv_at, id`).all(o.from, o.to);
@@ -2754,6 +2883,9 @@ export function analyze(db, name, o) {
     case 'get_event_review_queue': return { ...bounds, ...eventReviewQueue(db, o) };
     case 'get_threshold_sweep': return { ...bounds, ...thresholdSweep(db, o) };
     case 'get_threshold_drift': return { ...bounds, ...thresholdDrift(db, o) };
+    case 'get_spectrogram': return { ...bounds, ...spectrogram(db, o) };
+    case 'get_pga_histogram': return { ...bounds, ...pgaHistogram(db, o) };
+    case 'get_activity_heatmap': return { ...bounds, ...activityHeatmap(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

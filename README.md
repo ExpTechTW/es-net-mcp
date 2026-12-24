@@ -301,11 +301,14 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_event_review_queue` | 列出待人工檢視的已存事件：無分類、無來源、信心度過低或幀列重疊，附判定原因 |
 | `get_threshold_sweep` | 一次掃描多個門檻比較警報負載：各門檻的觸發幀數、冷卻後的警報數、被抑制次數與警報率 |
 | `get_threshold_drift` | 把區間切成等長視窗，追蹤建議門檻隨時間的漂移，附首末值、變化百分比與每日變化率 |
+| `get_spectrogram` | 逐視窗頻譜能量格（spectrogram／waterfall 資料）：每個等長視窗回傳各等寬頻帶的絕對能量 |
+| `get_pga_histogram` | 依對數等寬分箱統計幀 PGA 的振幅分布，附各箱計數與百分比 |
+| `get_activity_heatmap` | 日×時活動熱圖：每個當地日期回傳 24 個小時格的幀數與最大 PGA |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-45 個歷史分析工具中，多數可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+48 個歷史分析工具中，多數可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列號。以相同參數重掃同一時段會沿用既有事件，改用不同門檻則會另存一筆。`list_events` 可用 `from`（含）、`to`（不含）依事件開始時間篩選，也可用 `minPga` 只列峰值達門檻的候選；回傳的 `total` 與 `filters` 都反映套用後的條件。`replay_event`、`export_event` 與 `get_event_similarity` 只讀取列號在 `first_row_id` 到 `last_row_id` 之間、且接收時間落在 `[start, end)` 的幀。這樣能區分同一毫秒的多筆資料，也能排除清空後重用列號、時間在事件外的新幀。保留期清掉舊幀後事件仍在，回放會標示 `historyStatus` 為 `partial` 或 `missing`，並附 `retainedFrames` 和 `expectedFrames`。
 
@@ -366,6 +369,9 @@ SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列
 | 這個門檻加 30 秒冷卻一天會叫幾次 | `get_alert_load_forecast` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","threshold":8,"cooldownMs":30000}` |
 | 哪個門檻的警報負載最合理 | `get_threshold_sweep` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","thresholds":[2,4,8,16],"cooldownMs":30000}` |
 | 建議門檻這週有沒有在漂移 | `get_threshold_drift` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","windows":12}` |
+| 這週的頻譜能量隨時間怎麼變 | `get_spectrogram` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","windows":24,"bins":16}` |
+| 振幅大多落在什麼量級 | `get_pga_histogram` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00"}` |
+| 哪幾天、哪個時段活動最頻繁 | `get_activity_heatmap` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00"}` |
 | 這週事件是不是變多了 | `get_event_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","interval":"day"}` |
 | 已存事件大多被標成哪一類 | `get_event_catalog_summary` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","by":"category"}` |
 | 有沒有同一段振動被存了兩次 | `get_event_duplicates` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00"}` |
@@ -602,6 +608,14 @@ node server.mjs --ip <DEVICE_IP> --no-db-identity          # 明確關閉（預�
 `get_threshold_drift` 把區間切成 `windows` 個等長視窗（預設 12），逐視窗以 `quantile`（預設 0.99）與 `margin`（預設 2）計算建議門檻，回傳每視窗的 `recommended` 與來源、首末有效值、`changePct`（首末建議門檻的百分比變化）與 `changePerDay`。`changePct` 超過 50% 會標 `unstable_threshold`，屬背景明顯變化而非門檻本身的建議；空視窗回 `recommended: null` 並標 `windows_without_data`（全部空為 `no_frames`）。
 
 `update_events` 批次更新已存事件的 `category`、`confidence`（0–1）、`source`、`notes`；`clear` 列出的欄位會設為 `null`，且優先於同名的設定值。只改標記，不動幀、偵測設定與事件起訖。找不到的 `eventIds` 會列入 `missing`，不影響其他 id 的寫入；空 `eventIds`、非法 `clear` 欄位或沒有任何要設／要清的內容會直接拒絕。
+
+**視覺化資料**
+
+`get_spectrogram` 把區間切成 `windows` 個等長視窗（預設 24），逐視窗計算三軸（或指定 `axis`）頻譜並相加，依 `bins`（預設 16）切成等寬頻帶，回傳每視窗各頻帶的絕對能量（`psd[k] * df` 的加總，未正規化）與 `totalEnergy`。`maxHz` 預設為 `min(25, Nyquist)`，`highHz` 與 `binHz` 依實際採樣率決定。波形不足 8 個樣本的視窗標 `missing: true`、`bands: []`；全部無波形為 `no_waveform`、部分缺失為 `windows_without_waveform`。
+
+`get_pga_histogram` 以資料最小值與最大值為界，使用對數等寬分箱（`bins` 預設 20），回傳各箱邊界、計數與 `pct`；分箱在資料庫端以聚合查詢完成，長區間不會把全部 PGA 載入記憶體。最小值為 0 時以最大值的千分之一作為正數下界，0 值歸入第一箱，回傳的 `min` 仍是真實最小值。`maxPga` 可排除高於該值的幀。全部值相同時會把上界擴大至 `max * 1.001` 以維持非退化區間，所有值落入 bin 0。無幀時回報 `no_frames`。
+
+`get_activity_heatmap` 以 `utcOffsetMinutes`（預設 480，台灣 UTC+8）換算當地日期與小時，回傳範圍涵蓋的每個當地日（連續日填滿，中間無資料的日子亦回傳 24 個零值格）、每日 `total`、各小時格的 `count` 與 `maxPga`，以及 `peak`（計數最大的格，同數取較早者）。無幀時回報 `no_frames`，範圍超過 92 天時回報 `many_days`。
 
 ## 常駐 daemon 與 attach 模式
 

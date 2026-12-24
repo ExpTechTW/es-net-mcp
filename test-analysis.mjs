@@ -19,7 +19,7 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_recording_segments', 'get_data_recovery', 'get_restart_impact',
   'get_power_profile', 'get_network_profile', 'get_daily_digest',
   'get_memory_profile', 'get_cpu_profile', 'get_tilt_profile',
-  'get_event_catalog_summary', 'get_event_duplicates', 'get_event_category_trend', 'get_retention_impact', 'get_event_review_queue', 'get_threshold_sweep', 'get_threshold_drift', 'get_daily_report'];
+  'get_event_catalog_summary', 'get_event_duplicates', 'get_event_category_trend', 'get_retention_impact', 'get_event_review_queue', 'get_threshold_sweep', 'get_threshold_drift', 'get_spectrogram', 'get_pga_histogram', 'get_activity_heatmap', 'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
 const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'export_events', 'update_events', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
@@ -65,7 +65,7 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 79);
+    assert.equal(new Set(tools).size, 82);
     assert.ok(tools.includes('get_gap_diagnostics'));
     assert.ok(tools.includes('get_performance_diagnostics'));
     const diagnostics = (await tool('get_gap_diagnostics')).structuredContent;
@@ -1698,6 +1698,114 @@ async function testThresholdAndUpdate() {
   } finally { store.close(); }
 }
 
+async function testVisualizationData() {
+  const wave = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  assert.ok(wave.enabled, wave.reason);
+  try {
+    for (let win = 0; win < 4; win++) {
+      const freq = win < 2 ? 5 : 2;
+      for (let i = 0; i < 10; i++) {
+        const x = [], y = [], z = [];
+        for (let k = 0; k < 25; k++) {
+          const t = (i * 25 + k) / 50;
+          x.push(1.5 * Math.sin(2 * Math.PI * freq * t));
+          y.push(0.2 * Math.sin(2 * Math.PI * 7 * t));
+          z.push(0.3 * Math.sin(2 * Math.PI * 3 * t));
+        }
+        const at = start + win * 5000 + i * 500;
+        wave.insertFrame({ receivedAt: at, ts: at, frameId: win * 10 + i, x, y, z, sensorOnline: true, intensity: 1 });
+      }
+    }
+    const spec = await wave.runAnalysis('get_spectrogram', { from: start, to: start + 20000, windows: 4, bins: 10, maxHz: 10 });
+    assert.equal(spec.analysed, 4);
+    assert.equal(spec.grid.length, 4);
+    assert.equal(spec.stepMs, 5000);
+    assert.ok(spec.grid[0].bands[5] > spec.grid[2].bands[5], '5 Hz windows must dominate the 5-6 Hz band');
+    assert.ok(spec.grid[1].bands[5] > spec.grid[3].bands[5], '5 Hz windows must dominate the 5-6 Hz band');
+    assert.ok(spec.grid[2].bands[2] > spec.grid[0].bands[2], '2 Hz windows must dominate the 2-3 Hz band');
+    assert.ok(spec.grid[3].bands[2] > spec.grid[1].bands[2], '2 Hz windows must dominate the 2-3 Hz band');
+  } finally { wave.close(); }
+
+  // A sample-rate change mid-range rebases every row onto one frequency axis.
+  const mixed = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  assert.ok(mixed.enabled, mixed.reason);
+  try {
+    for (let i = 0; i < 10; i++) {
+      const x = [], y = [], z = [];
+      for (let k = 0; k < 25; k++) {
+        const t = (i * 25 + k) / 50;
+        x.push(1.5 * Math.sin(2 * Math.PI * 5 * t));
+        y.push(0);
+        z.push(0);
+      }
+      mixed.insertFrame({ receivedAt: start + i * 500, ts: start + i * 500, frameId: i, x, y, z, sensorOnline: true, intensity: 1 });
+    }
+    for (let i = 0; i < 5; i++) {
+      const x = [], y = [], z = [];
+      for (let k = 0; k < 50; k++) {
+        const t = (i * 50 + k) / 55.5556;
+        x.push(1.5 * Math.sin(2 * Math.PI * 5 * t));
+        y.push(0);
+        z.push(0);
+      }
+      mixed.insertFrame({ receivedAt: start + 5000 + i * 1000, ts: start + 5000 + i * 1000, frameId: 100 + i, x, y, z, sensorOnline: true, intensity: 1 });
+    }
+    const mixedSpec = await mixed.runAnalysis('get_spectrogram', { from: start, to: start + 10000, windows: 2, bins: 10 });
+    assert.equal(mixedSpec.analysed, 2);
+    assert.ok(mixedSpec.warnings.includes('sample_rate_changed'));
+    assert.equal(mixedSpec.level, 'warning');
+    assert.ok(Number.isFinite(mixedSpec.highHz) && mixedSpec.highHz > 0);
+    assert.equal(mixedSpec.grid[0].bands.length, 10);
+    assert.equal(mixedSpec.grid[1].bands.length, 10);
+  } finally { mixed.close(); }
+
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  assert.ok(store.enabled, store.reason);
+  try {
+    for (let i = 0; i < 10; i++) {
+      const at = start + i * 3600000;
+      store.insertFrame({ receivedAt: at, ts: at, frameId: i, x: [i + 1], y: [0], z: [0], sensorOnline: true, intensity: i + 1 });
+    }
+    const hist = await store.runAnalysis('get_pga_histogram', { from: start, to: start + 10 * 3600000 });
+    assert.equal(hist.frames, 10);
+    assert.equal(hist.bins.length, 20);
+    assert.equal(hist.bins.reduce((s, b) => s + b.count, 0), 10);
+    assert.ok(Math.abs(hist.bins.reduce((s, b) => s + b.pct, 0) - 100) < 1, 'pct must sum to about 100');
+    assert.ok(Math.abs(hist.bins[0].low - 1) < 1e-6);
+    assert.ok(Math.abs(hist.bins.at(-1).high - 10) < 1e-6);
+    const capped = await store.runAnalysis('get_pga_histogram', { from: start, to: start + 10 * 3600000, maxPga: 5 });
+    assert.equal(capped.frames, 5);
+    const emptyHist = await store.runAnalysis('get_pga_histogram', { from: start + 30 * 86400000, to: start + 30 * 86400000 + 3600000 });
+    assert.equal(emptyHist.frames, 0);
+    assert.deepEqual(emptyHist.warnings, ['no_frames']);
+    assert.equal(emptyHist.level, 'unknown');
+
+    const heat = await store.runAnalysis('get_activity_heatmap', { from: start, to: start + 2 * 86400000 });
+    assert.equal(heat.days.length, 2);
+    assert.equal(heat.days[0].hours[0].count, 1);
+    assert.equal(heat.days[0].hours[0].maxPga, 1);
+    assert.equal(heat.days[0].hours[9].count, 1);
+    assert.equal(heat.days[0].hours[9].maxPga, 10);
+    assert.equal(heat.days[1].total, 0);
+    assert.equal(heat.peak.date, '2025-01-01');
+    assert.equal(heat.peak.hour, 0);
+    assert.equal(heat.peak.count, 1);
+    const emptyHeat = await store.runAnalysis('get_activity_heatmap', { from: start + 30 * 86400000, to: start + 30 * 86400000 + 86400000 });
+    assert.equal(emptyHeat.peak, null);
+    assert.deepEqual(emptyHeat.warnings, ['no_frames']);
+    assert.equal(emptyHeat.level, 'unknown');
+
+    // A zero-PGA range edge must not produce NaN bin boundaries.
+    store.insertFrame({ receivedAt: start + 10 * 3600000, ts: start + 10 * 3600000, frameId: 99, x: [0], y: [0], z: [0], sensorOnline: true, intensity: 0 });
+    const zeroHist = await store.runAnalysis('get_pga_histogram', { from: start, to: start + 11 * 3600000 });
+    assert.equal(zeroHist.min, 0);
+    assert.equal(zeroHist.frames, 11);
+    assert.equal(zeroHist.bins.reduce((s, b) => s + b.count, 0), 11);
+    assert.ok(zeroHist.bins.every(b => Number.isFinite(b.low) && Number.isFinite(b.high)), 'bin edges must stay finite');
+    assert.ok(zeroHist.bins[0].count >= 1, 'the zero frame lands in the first bin');
+  } finally { store.close(); }
+}
+
 if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
   // The receiver has its own fetch. Keep it on a silent local fixture.
@@ -1816,6 +1924,14 @@ if (!isMainThread) {
   assert.equal(analysisOptions('get_threshold_drift', { from: start, to: start + 1000 }).quantile, 0.99);
   assert.equal(analysisOptions('get_threshold_drift', { from: start, to: start + 1000 }).margin, 2);
   assert.throws(() => analysisOptions('get_threshold_drift', { windows: 1 }), /Invalid/);
+  assert.equal(analysisOptions('get_spectrogram', { from: start, to: start + 1000 }).windows, 24);
+  assert.equal(analysisOptions('get_spectrogram', { from: start, to: start + 1000 }).bins, 16);
+  assert.equal(analysisOptions('get_spectrogram', { from: start, to: start + 1000 }).axis, 'vector');
+  assert.throws(() => analysisOptions('get_spectrogram', { windows: 1 }), /Invalid/);
+  assert.throws(() => analysisOptions('get_spectrogram', { axis: 'foo' }), /Invalid/);
+  assert.equal(analysisOptions('get_pga_histogram', { from: start, to: start + 1000 }).bins, 20);
+  assert.throws(() => analysisOptions('get_pga_histogram', { bins: 2 }), /Invalid/);
+  assert.equal(analysisOptions('get_activity_heatmap', { from: start, to: start + 1000 }).utcOffsetMinutes, 480);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-analysis-'));
@@ -1837,6 +1953,7 @@ if (!isMainThread) {
       await testEventCatalog();
       await testRetentionAndExport();
       await testThresholdAndUpdate();
+      await testVisualizationData();
       testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');
