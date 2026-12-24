@@ -225,6 +225,19 @@ export const ANALYSIS_TOOLS = [
     minConfidence: { type: 'number', minimum: 0, maximum: 1, default: 0.5, description: 'Confidence below this counts as low; missing confidence also counts.' },
     limit: integer(1, 200, 20, 'Maximum queue entries to return.'),
   }),
+  tool('get_threshold_sweep', 'Compare alert load across multiple thresholds in one scan: triggered frames, alerts after cooldown, suppressed repeats and alert rate per threshold.', {
+    ...range, ...cadence,
+    thresholds: { type: 'array', description: 'Thresholds to evaluate. Defaults to 2, 4, 8, 16.' },
+    cooldownMs: integer(0, 3600000, 30000, 'Quiet time after an alert during which further triggers count as suppressed.'),
+    utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset for the per-day breakdown, default Taiwan UTC+8.'),
+  }),
+  tool('get_threshold_drift', 'Track how the adaptive threshold recommendation drifts across equal windows of the range.', {
+    ...range, ...cadence,
+    windows: integer(2, 96, 12, 'Number of equal windows the range is split into.'),
+    quantile: { type: 'number', exclusiveMinimum: 0.5, default: 0.99, description: 'Background quantile used as the base level; must be above 0.5 and below 1.' },
+    margin: { type: 'number', exclusiveMinimum: 0, default: 2, description: 'Multiplier applied to the quantile to leave headroom above the measured noise.' },
+    maxPga: { type: 'number', exclusiveMinimum: 0, description: 'Exclude frames with PGA above this value, so one large event does not define the background.' },
+  }),
   tool('get_daily_report', 'Local calendar day summary of vibration, quality, baseline, health and event candidates. Today stops at now.', {
     date: { type: 'string', description: 'YYYY-MM-DD, defaults to today.' },
     utcOffsetMinutes: integer(-720, 840, 480, 'Fixed UTC offset in minutes, default Taiwan UTC+8.'),
@@ -321,8 +334,15 @@ export function analysisOptions(name, args, now = Date.now()) {
   if (name === 'get_event_review_queue' && !(o.minConfidence >= 0 && o.minConfidence <= 1)) {
     throw new Error('minConfidence must be between 0 and 1');
   }
-  if (name === 'get_adaptive_threshold' && !(o.quantile > 0.5 && o.quantile < 1)) {
+  if ((name === 'get_adaptive_threshold' || name === 'get_threshold_drift') && !(o.quantile > 0.5 && o.quantile < 1)) {
     throw new Error('quantile must be above 0.5 and below 1');
+  }
+  if (name === 'get_threshold_sweep') {
+    if (o.thresholds === undefined) {
+      o.thresholds = [2, 4, 8, 16];
+    } else if (!Array.isArray(o.thresholds) || o.thresholds.length < 1 || o.thresholds.length > 12 || !o.thresholds.every(v => Number.isFinite(v) && v > 0)) {
+      throw new Error('thresholds must be 1..12 positive numbers');
+    }
   }
   if (name === 'get_storage_forecast' || name === 'get_restart_impact') o.now = now;
   if (name === 'get_noise_hourly_profile' && args.from === undefined) {
@@ -1825,6 +1845,41 @@ function alertLoadForecast(db, o) {
   };
 }
 
+function thresholdSweep(db, o) {
+  const results = [];
+  const warnings = [];
+  let anyNoFrames = false, anyTruncated = false;
+  for (const threshold of o.thresholds) {
+    const r = alertLoadForecast(db, { ...o, threshold });
+    if (r.frames === 0) anyNoFrames = true;
+    if (r.warnings.includes('truncated_scan')) anyTruncated = true;
+    for (const w of r.warnings) if (!warnings.includes(w)) warnings.push(w);
+    results.push({ threshold, triggeredFrames: r.triggeredFrames, alerts: r.alerts, suppressed: r.suppressed, alertsPerDay: r.alertsPerDay, meanIntervalBetweenAlertsMs: r.meanIntervalBetweenAlertsMs });
+  }
+  const level = anyNoFrames ? 'unknown' : (anyTruncated || results.every(r => r.alerts === 0)) ? 'warning' : 'ok';
+  return { thresholds: results, cooldownMs: o.cooldownMs, warnings, level };
+}
+
+function thresholdDrift(db, o) {
+  const { spans, stepMs } = windowSpans(o, o.windows);
+  const entries = [];
+  for (const span of spans) {
+    const r = adaptiveThreshold(db, { ...o, from: span.from, to: span.to });
+    entries.push({ from: iso(span.from), to: iso(span.to), recommended: r.recommended ?? null, recommendedSource: r.recommendedSource ?? null });
+  }
+  const valid = entries.filter(e => e.recommended != null);
+  const first = valid.length ? valid[0].recommended : null;
+  const last = valid.length ? valid[valid.length - 1].recommended : null;
+  const changePct = first == null || last == null || first === 0 ? null : 100 * (last - first) / first;
+  const changePerDay = first == null || last == null ? null : (last - first) / ((o.to - o.from) / DAY);
+  const warnings = [];
+  if (!valid.length) warnings.push('no_frames');
+  else if (valid.length < entries.length) warnings.push('windows_without_data');
+  if (changePct != null && Math.abs(changePct) > 50) warnings.push('unstable_threshold');
+  const level = !valid.length ? 'unknown' : changePct != null && Math.abs(changePct) > 50 ? 'warning' : 'ok';
+  return { windows: o.windows, stepMs, quantile: o.quantile, margin: o.margin, entries, first, last, changePct, changePerDay, warnings, level };
+}
+
 function recordingSegments(db, o) {
   const rows = db.prepare(`SELECT recv_at, n, pga FROM frames
     WHERE ${windowSql} AND ${valid} ORDER BY recv_at, id`).all(o.from, o.to);
@@ -2697,6 +2752,8 @@ export function analyze(db, name, o) {
     case 'get_event_category_trend': return { ...bounds, ...eventCategoryTrend(db, o) };
     case 'get_retention_impact': return retentionImpact(db, o);
     case 'get_event_review_queue': return { ...bounds, ...eventReviewQueue(db, o) };
+    case 'get_threshold_sweep': return { ...bounds, ...thresholdSweep(db, o) };
+    case 'get_threshold_drift': return { ...bounds, ...thresholdDrift(db, o) };
     case 'get_daily_report': {
       const { quality, detection } = scan(db, o, true);
       const summary = stats(db, o, quality);

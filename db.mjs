@@ -749,6 +749,30 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
 
     // Candidates are cheap to keep but not free: aging them out is a separate
     // decision from pruning frames, because a candidate outlives its waveform.
+    const updateEvents = (ids, fields) => {
+      if (!Array.isArray(ids) || !ids.length) return { updated: 0, missing: [] };
+      const cols = [];
+      for (const [k, v] of Object.entries(fields ?? {})) {
+        if (['category', 'confidence', 'source', 'notes'].includes(k)) cols.push([k, v]);
+      }
+      if (!cols.length) return { updated: 0, missing: [...ids] };
+      const stmt = db.prepare(`UPDATE events SET ${cols.map(([k]) => `${k} = ?`).join(', ')} WHERE id = ?`);
+      const updated = [];
+      const missing = [];
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const id of ids) {
+          const info = stmt.run(...cols.map(([, v]) => v ?? null), id);
+          if (Number(info.changes || 0) > 0) updated.push(id); else missing.push(id);
+        }
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        throw e;
+      }
+      return { updated: updated.length, missing };
+    };
+
     const pruneEvents = ({ beforeMs = null, eventIds = null } = {}) => {
       flush();
       if (Array.isArray(eventIds) && eventIds.length) {
@@ -987,7 +1011,7 @@ export function openStoreSafe({ dbPath, retentionDays = 7, identity = false, log
       identity: !!identity,
       writeBatch, gapDiagnostics,
       insertFrame, insertStatus, insertIdentity, latestIdentity, flush, query, scanExtents, stats, prune, trendPoints,
-      insertEvents, listEvents, getEvent, replayEvent,
+      insertEvents, updateEvents, listEvents, getEvent, replayEvent,
       pruneEvents,
       export: options => { flush(); return exportRows(db, { ...options, identity }); }, runAnalysis, performanceStatus, close,
     };

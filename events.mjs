@@ -75,6 +75,14 @@ export const EVENT_TOOLS = [
     limit: { type: 'integer', minimum: 1, maximum: 500, default: 500, description: 'Maximum events to export.' },
     order: { type: 'string', enum: ['asc', 'desc'], default: 'desc', description: 'Order by event start time.' },
   }),
+  tool('update_events', 'Batch-update saved event annotations: category, confidence, source or notes, or clear those fields.', {
+    eventIds: { type: 'array', description: 'Saved event ids to update. Required.' },
+    category: { type: 'string', description: 'Event category label.' },
+    confidence: { type: 'number', minimum: 0, maximum: 1, description: 'Classification confidence from 0 to 1.' },
+    source: { type: 'string', description: 'Who or what classified the event.' },
+    notes: { type: 'string', description: 'Free-form notes about the event.' },
+    clear: { type: 'array', description: 'Fields to clear: any of category, confidence, source, notes.' },
+  }, ['eventIds']),
   tool('prune_events', 'Delete saved candidates, either older than before/keepDays or by explicit ids. Frames are untouched, so this only forgets the candidate records.', {
     before: { type: ['string', 'integer'], description: 'Delete candidates starting before this time: ISO with zone or epoch ms.' },
     keepDays: { type: 'number', exclusiveMinimum: 0, description: 'Shorthand for before = now - keepDays days.' },
@@ -289,6 +297,25 @@ export function exportEvents(store, args = {}) {
   return { path: target, format, rows: collected.length, bytes };
 }
 
+export function updateEvents(store, args = {}) {
+  const ids = args.eventIds;
+  if (!Array.isArray(ids) || !ids.length || !ids.every(id => Number.isSafeInteger(id) && id > 0)) throw new Error('eventIds must be a non-empty array of positive integers');
+  const clearList = args.clear ?? [];
+  if (!Array.isArray(clearList) || clearList.some(f => !['category', 'confidence', 'source', 'notes'].includes(f))) throw new Error('clear may only contain category, confidence, source, notes');
+  const fields = {};
+  for (const f of ['category', 'confidence', 'source', 'notes']) {
+    if (clearList.includes(f)) { fields[f] = null; continue; }
+    if (Object.hasOwn(args, f) && args[f] !== undefined) {
+      if (f === 'confidence' && (!Number.isFinite(args[f]) || args[f] < 0 || args[f] > 1)) throw new Error('confidence must be between 0 and 1');
+      if (f !== 'confidence' && typeof args[f] !== 'string') throw new Error(`${f} must be a string`);
+      fields[f] = args[f];
+    }
+  }
+  if (!Object.keys(fields).length) throw new Error('nothing to update');
+  const result = store.updateEvents(ids, fields);
+  return { updated: result.updated, missing: result.missing, fields: Object.keys(fields) };
+}
+
 export function pruneEvents(store, args = {}) {
   const eventIds = Array.isArray(args.eventIds) && args.eventIds.length ? args.eventIds : null;
   let beforeMs = null;
@@ -319,6 +346,7 @@ export function callEventTool(name, store, args = {}) {
     case 'replay_event': return replayEvent(store, args);
     case 'export_event': return exportEvent(store, args);
     case 'export_events': return exportEvents(store, args);
+    case 'update_events': return updateEvents(store, args);
     case 'prune_events': return pruneEvents(store, args);
     default: throw new Error(`unknown event tool ${name}`);
   }

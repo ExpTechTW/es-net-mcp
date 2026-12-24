@@ -261,6 +261,15 @@ assert.equal(full.frames[0].count, full.frames[0].x.length);
 const ids = full.frames.map(f => f.id);
 assert.deepEqual(ids, [...ids].sort((a, b) => a - b), "frames come back in receive order");
 
+const upd = store.updateEvents([saved.eventId, 999999], { category: "earthquake", confidence: 0.95 });
+assert.equal(upd.updated, 1, "updateEvents writes the targeted event");
+assert.ok(upd.missing.includes(999999), "updateEvents reports missing ids");
+assert.equal(store.getEvent({ eventId: saved.eventId }).category, "earthquake");
+const updClear = store.updateEvents([saved.eventId], { category: null, confidence: null });
+assert.equal(updClear.updated, 1, "clearing annotations counts as an update");
+assert.equal(store.getEvent({ eventId: saved.eventId }).category, null, "cleared category is null");
+assert.equal(store.getEvent({ eventId: saved.eventId }).confidence, null, "cleared confidence is null");
+
 // Pruning candidates is separate from pruning frames: the row range is untouched.
 assert.equal(store.pruneEvents({ beforeMs: 0 }).removed, 0, "nothing is older than the beginning of time");
 assert.equal(store.pruneEvents({ beforeMs: Date.now() + 86400000 }).removed, 3, "a future cutoff removes every candidate");

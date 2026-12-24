@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Worker, isMainThread } from 'node:worker_threads';
 import { openStoreSafe, SQLITE_AVAILABLE } from './db.mjs';
 import { ANALYSIS_TOOLS, analysisOptions } from './analysis.mjs';
-import { EVENT_TOOLS, exportEvents } from './events.mjs';
+import { EVENT_TOOLS, exportEvents, callEventTool } from './events.mjs';
 
 // The tools this file imports directly. server.mjs also spreads EVENT_TOOLS, so
 // the full tool list is asserted as a superset where the server is exercised.
@@ -19,9 +19,9 @@ const analysisNames = ['get_history_stats', 'get_history_trend', 'query_status_h
   'get_recording_segments', 'get_data_recovery', 'get_restart_impact',
   'get_power_profile', 'get_network_profile', 'get_daily_digest',
   'get_memory_profile', 'get_cpu_profile', 'get_tilt_profile',
-  'get_event_catalog_summary', 'get_event_duplicates', 'get_event_category_trend', 'get_retention_impact', 'get_event_review_queue', 'get_daily_report'];
+  'get_event_catalog_summary', 'get_event_duplicates', 'get_event_category_trend', 'get_retention_impact', 'get_event_review_queue', 'get_threshold_sweep', 'get_threshold_drift', 'get_daily_report'];
 const quakeNames = ['match_earthquakes'];
-const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'export_events', 'prune_events'];
+const eventNames = ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'export_events', 'update_events', 'prune_events'];
 const alertNames = ['set_alert_rule', 'get_alert_status', 'list_alerts', 'clear_alerts'];
 const names = [...analysisNames, ...quakeNames, ...eventNames, ...alertNames];
 const date = '2025-01-01';
@@ -65,7 +65,7 @@ async function exerciseServer(file) {
   const tool = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   try {
     const tools = (await rpc('tools/list')).tools.map(t => t.name);
-    assert.equal(new Set(tools).size, 76);
+    assert.equal(new Set(tools).size, 79);
     assert.ok(tools.includes('get_gap_diagnostics'));
     assert.ok(tools.includes('get_performance_diagnostics'));
     const diagnostics = (await tool('get_gap_diagnostics')).structuredContent;
@@ -80,7 +80,8 @@ async function exerciseServer(file) {
     assert.equal(live.windowMs, 1800000);
     assert.equal(live.windowCoverage.historyCap, 3600);
     assert.equal(live.windowCoverage.coverage, 0);
-    const argsFor = name => name === 'get_retention_impact' ? { before: new Date(start + 120000).toISOString() }
+    const argsFor = name => name === 'update_events' ? { eventIds: [1] }
+      : name === 'get_retention_impact' ? { before: new Date(start + 120000).toISOString() }
       : name === 'get_daily_report' ? { date }
       : name === 'match_earthquakes' ? { ...range, threshold: 8, reports: [{ id: 't', time: new Date(start + 500).toISOString(), magnitude: 4 }] }
       : name === 'get_event_comparison' || name === 'compare_periods' ? { ...range, compareFrom: start + 60000 }
@@ -1635,6 +1636,68 @@ async function testPowerNetworkDigest() {
   } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
 }
 
+async function testThresholdAndUpdate() {
+  const store = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+  assert.ok(store.enabled, store.reason);
+  try {
+    for (let i = 0; i < 40; i++) {
+      const at = start + i * 500;
+      const pga = i % 3 === 0 ? 1 : i % 3 === 1 ? 10 : 20;
+      store.insertFrame({ receivedAt: at, ts: at, frameId: i, x: [pga], y: [0], z: [0], sensorOnline: true, intensity: 2 });
+    }
+    const sweep = await store.runAnalysis('get_threshold_sweep', { from: start, to: start + 20000, thresholds: [5, 15], cooldownMs: 2000 });
+    assert.equal(sweep.thresholds.length, 2);
+    assert.ok(sweep.thresholds[0].triggeredFrames > sweep.thresholds[1].triggeredFrames, 'lower threshold triggers more frames');
+    assert.ok(sweep.thresholds[0].alerts > sweep.thresholds[1].alerts, 'alerts decrease with threshold');
+    assert.ok(sweep.thresholds[0].alerts < sweep.thresholds[0].triggeredFrames, 'cooldown suppresses alerts');
+    // Drift on a separate store: first half quiet (pga 1), second half louder (pga 4).
+    const driftStore = openStoreSafe({ dbPath: ':memory:', retentionDays: 0 });
+    assert.ok(driftStore.enabled, driftStore.reason);
+    try {
+      for (let i = 0; i < 20; i++) {
+        const at = start + i * 500;
+        driftStore.insertFrame({ receivedAt: at, ts: at, frameId: i, x: [1], y: [0], z: [0], sensorOnline: true, intensity: 1 });
+      }
+      for (let i = 0; i < 20; i++) {
+        const at = start + 60000 + i * 500;
+        driftStore.insertFrame({ receivedAt: at, ts: at, frameId: 1000 + i, x: [4], y: [0], z: [0], sensorOnline: true, intensity: 2 });
+      }
+      const drift = await driftStore.runAnalysis('get_threshold_drift', { from: start, to: start + 120000, windows: 2, margin: 3, quantile: 0.95 });
+      assert.equal(drift.entries.length, 2);
+      assert.ok(drift.entries[1].recommended > drift.entries[0].recommended, 'second window recommendation is higher');
+      assert.ok(drift.changePct > 0);
+    } finally { driftStore.close(); }
+    // Empty ranges.
+    const emptySweep = await store.runAnalysis('get_threshold_sweep', { from: start + 30 * 86400000, to: start + 30 * 86400000 + 10000, thresholds: [5, 15], cooldownMs: 0 });
+    assert.equal(emptySweep.level, 'unknown');
+    assert.ok(emptySweep.warnings.includes('no_frames'));
+    const emptyDrift = await store.runAnalysis('get_threshold_drift', { from: start + 30 * 86400000, to: start + 30 * 86400000 + 100000, windows: 2 });
+    assert.equal(emptyDrift.level, 'unknown');
+    assert.ok(emptyDrift.warnings.includes('no_frames'));
+    // update_events.
+    const inserted = store.insertEvents([
+      { startAt: start + 1000, endAt: start + 3000, lastTriggeredAt: start + 2000, firstRowId: 100, lastRowId: 110, detector: 'test-threshold', triggeredFrames: 5, maxPga: 10, peakAt: start + 2000 },
+      { startAt: start + 6000, endAt: start + 9000, lastTriggeredAt: start + 7000, firstRowId: 200, lastRowId: 210, detector: 'test-threshold', triggeredFrames: 4, maxPga: 12, peakAt: start + 7000 },
+    ]);
+    assert.equal(inserted.saved, 2);
+    const [victim] = inserted.events;
+    const upd = await callEventTool('update_events', store, { eventIds: [victim.eventId, 999999], category: 'earthquake', confidence: 0.9 });
+    assert.equal(upd.updated, 1);
+    assert.ok(upd.missing.includes(999999));
+    const got = store.getEvent({ eventId: victim.eventId });
+    assert.equal(got.category, 'earthquake');
+    assert.equal(got.confidence, 0.9);
+    const cleared = await callEventTool('update_events', store, { eventIds: [victim.eventId], clear: ['category', 'confidence'] });
+    assert.equal(cleared.updated, 1);
+    const got2 = store.getEvent({ eventId: victim.eventId });
+    assert.equal(got2.category, null);
+    assert.equal(got2.confidence, null);
+    assert.throws(() => callEventTool('update_events', store, { eventIds: [] }), /eventIds/);
+    assert.throws(() => callEventTool('update_events', store, { eventIds: [victim.eventId], clear: ['detector'] }), /clear/);
+    assert.throws(() => callEventTool('update_events', store, { eventIds: [victim.eventId] }), /nothing to update/);
+  } finally { store.close(); }
+}
+
 if (!isMainThread) {
   globalThis.fetch = () => new Promise(() => {});
   // The receiver has its own fetch. Keep it on a silent local fixture.
@@ -1645,7 +1708,7 @@ if (!isMainThread) {
   await import('./server.mjs');
 } else {
   assert.deepEqual(ANALYSIS_TOOLS.map(t => t.name), [...analysisNames, ...quakeNames]);
-  assert.deepEqual(EVENT_TOOLS.map(t => t.name), ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'export_events', 'prune_events']);
+  assert.deepEqual(EVENT_TOOLS.map(t => t.name), ['save_events', 'list_events', 'get_event', 'replay_event', 'export_event', 'export_events', 'update_events', 'prune_events']);
   assert.deepEqual(EVENT_TOOLS.find(t => t.name === 'get_event').inputSchema.required, ['eventId']);
   assert.equal(EVENT_TOOLS.find(t => t.name === 'replay_event').inputSchema.properties.includeWaveform.type, 'boolean');
   assert.equal(EVENT_TOOLS.find(t => t.name === 'save_events').inputSchema.properties.save.default, true);
@@ -1745,6 +1808,14 @@ if (!isMainThread) {
   assert.equal(analysisOptions('get_event_review_queue', { from: start, to: start + 1000 }).limit, 20);
   assert.throws(() => analysisOptions('get_event_review_queue', { from: start, to: start + 1000, minConfidence: 1.5 }), /minConfidence/);
   assert.throws(() => analysisOptions('get_event_review_queue', { from: start, to: start + 1000, limit: 201 }), /Invalid/);
+  assert.deepEqual(analysisOptions('get_threshold_sweep', { from: start, to: start + 1000 }).thresholds, [2, 4, 8, 16]);
+  assert.throws(() => analysisOptions('get_threshold_sweep', { thresholds: [] }), /thresholds/);
+  assert.throws(() => analysisOptions('get_threshold_sweep', { thresholds: [0] }), /thresholds/);
+  assert.throws(() => analysisOptions('get_threshold_sweep', { thresholds: Array(13).fill(1) }), /thresholds/);
+  assert.equal(analysisOptions('get_threshold_drift', { from: start, to: start + 1000 }).windows, 12);
+  assert.equal(analysisOptions('get_threshold_drift', { from: start, to: start + 1000 }).quantile, 0.99);
+  assert.equal(analysisOptions('get_threshold_drift', { from: start, to: start + 1000 }).margin, 2);
+  assert.throws(() => analysisOptions('get_threshold_drift', { windows: 1 }), /Invalid/);
   await exerciseServer(null);
   if (SQLITE_AVAILABLE) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-net-analysis-'));
@@ -1765,6 +1836,7 @@ if (!isMainThread) {
       await testPowerNetworkDigest();
       await testEventCatalog();
       await testRetentionAndExport();
+      await testThresholdAndUpdate();
       testCapacity();
     } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
   } else console.log('SKIP analysis SQLite tests (node:sqlite unavailable)');

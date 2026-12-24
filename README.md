@@ -263,6 +263,7 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `replay_event` | 回放首末觸發列之間且接收時間在事件內的幀，可帶波形。部分或全部幀已過保留期時回報 `partial` 或 `missing` |
 | `export_event` | 把單一事件寫成檔案：**miniSEED**（三軸波形，給 ObsPy／SeisComP）、CSV 或 JSONL；用的是事件的幀列範圍，所以內容與 `replay_event` 一致 |
 | `export_events` | 批次把符合篩選條件的已存事件目錄（僅 metadata）寫成單一 CSV 或 JSONL 檔；最多 500 列 |
+| `update_events` | 批次更新已存事件的標記屬性（`category`、`confidence`、`source`、`notes`），或以 `clear` 刪除這些屬性；只動標記，不動幀與偵測設定 |
 | `prune_events` | 刪除已存事件：`before`／`keepDays` 依時間，或 `eventIds` 指定；只刪事件紀錄，不動幀 |
 | `set_alert_rule` | 設定即時 PGA 警報規則：`threshold`、`cooldownMs`（預設 30000）、可選 `webhookUrl`；`capture:true` 會把觸發前後的視窗自動存成事件（`capturePreMs` 預設 10000、`capturePostMs` 預設 20000）；`enabled:false` 保留規則但停用，`clear:true` 移除規則 |
 | `get_alert_status` | 目前規則、累計觸發／被冷卻抑制次數、通知與 webhook 成功失敗計數、自動捕捉次數與 `lastCapture`、最後一次警報時間 |
@@ -298,11 +299,13 @@ oled_sleep=1&buzz1=2&buzz2=4
 | `get_event_category_trend` | 已存事件按當地日或週分組的分類明細：每時段各分類筆數，附整體分類總數 |
 | `get_retention_impact` | 估算保留期截止點會刪掉什麼：幀、狀態、缺口紀錄與已存事件的 removable 計數，及哪些事件會因此失去波形 |
 | `get_event_review_queue` | 列出待人工檢視的已存事件：無分類、無來源、信心度過低或幀列重疊，附判定原因 |
+| `get_threshold_sweep` | 一次掃描多個門檻比較警報負載：各門檻的觸發幀數、冷卻後的警報數、被抑制次數與警報率 |
+| `get_threshold_drift` | 把區間切成等長視窗，追蹤建議門檻隨時間的漂移，附首末值、變化百分比與每日變化率 |
 | `get_daily_report` | 依當地日期彙整統計、資料品質、健康、背景振動與事件，預設台灣時間今天 |
 
 ### 歷史分析範例
 
-43 個歷史分析工具中，多數可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
+45 個歷史分析工具中，多數可用 `{}` 呼叫（`get_event_comparison` 與 `compare_periods` 另需 `compareFrom`，`match_earthquakes` 需帶 `reports`）。需要啟用 SQLite，停用時會回傳 `enabled: false` 和原因。只讀取既有資料表，開啟時最多補上 status v3 與事件表的欄位（`ALTER TABLE ADD COLUMN`／`CREATE TABLE IF NOT EXISTS`，原有列與數值不變），呼叫端不需要自行升級資料庫。檔案型資料庫會由背景執行緒處理分析請求，預設 2 個槽可同時跑，單份報告各自使用同一份 SQLite 快照（同一時間只會有一個槽處理一個請求，慢的掃描不會擋住其他分析工具；單次超過 60 秒會直接回報錯誤並回收該槽）；頻譜、事件、波形與極化工具會讀取時間窗內的波形 BLOB，其餘工具只查幀摘要及數值狀態，兩者都不讀身分紀錄。
 
 SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列號。以相同參數重掃同一時段會沿用既有事件，改用不同門檻則會另存一筆。`list_events` 可用 `from`（含）、`to`（不含）依事件開始時間篩選，也可用 `minPga` 只列峰值達門檻的候選；回傳的 `total` 與 `filters` 都反映套用後的條件。`replay_event`、`export_event` 與 `get_event_similarity` 只讀取列號在 `first_row_id` 到 `last_row_id` 之間、且接收時間落在 `[start, end)` 的幀。這樣能區分同一毫秒的多筆資料，也能排除清空後重用列號、時間在事件外的新幀。保留期清掉舊幀後事件仍在，回放會標示 `historyStatus` 為 `partial` 或 `missing`，並附 `retainedFrames` 和 `expectedFrames`。
 
@@ -333,6 +336,8 @@ SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列
 | 把某個事件存成檔案給別人 | `export_event` | `{"eventId":3,"format":"mseed","path":"G:/tmp/es-3.mseed"}` |
 | 批次匯出事件目錄給分析 | `export_events` | `{"format":"csv","from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00"}` |
 | 清掉 30 天前的事件紀錄 | `prune_events` | `{"keepDays":30}` |
+| 批次改標已存事件 | `update_events` | `{"eventIds":[3],"category":"earthquake","confidence":0.9}` |
+| 清除已存事件的標記 | `update_events` | `{"eventIds":[3],"clear":["category","confidence"]}` |
 | 這批振動有沒有對上官方地震報告 | `match_earthquakes` | `{"from":"2026-01-01T03:00:00+08:00","to":"2026-01-01T04:00:00+08:00","threshold":8,"stationLat":25.03,"stationLon":121.56,"reports":[{"id":"CWA-1","time":"2026-01-01T03:12:10+08:00","magnitude":5.2,"lat":24.1,"lon":121.6}]}` |
 | PGA 超過 10 就在串流上通知我 | `set_alert_rule` | `{"threshold":10,"cooldownMs":60000}` |
 | PGA 超過 10 就通知我並自動留下紀錄 | `set_alert_rule` | `{"threshold":10,"capture":true}` |
@@ -359,6 +364,8 @@ SQLite 的 `events` 表保留每筆振動候選的偵測設定與首末觸發列
 | 測站的傾角有明顯變化嗎 | `get_tilt_profile` | `{"tiltLimitDeg":5}` |
 | 裝置時鐘是不是一天比一天慢 | `get_latency_profile` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-02T00:00:00+08:00","buckets":24}` |
 | 這個門檻加 30 秒冷卻一天會叫幾次 | `get_alert_load_forecast` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","threshold":8,"cooldownMs":30000}` |
+| 哪個門檻的警報負載最合理 | `get_threshold_sweep` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","thresholds":[2,4,8,16],"cooldownMs":30000}` |
+| 建議門檻這週有沒有在漂移 | `get_threshold_drift` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-08T00:00:00+08:00","windows":12}` |
 | 這週事件是不是變多了 | `get_event_trend` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","interval":"day"}` |
 | 已存事件大多被標成哪一類 | `get_event_catalog_summary` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00","by":"category"}` |
 | 有沒有同一段振動被存了兩次 | `get_event_duplicates` | `{"from":"2026-01-01T00:00:00+08:00","to":"2026-01-15T00:00:00+08:00"}` |
@@ -587,6 +594,14 @@ node server.mjs --ip <DEVICE_IP> --no-db-identity          # 明確關閉（預�
 `get_event_review_queue` 列出 `from`（含）至 `to`（不含）內待人工檢視的已存事件：判定原因包括 `uncategorized`（無分類）、`no_source`（無來源）、`low_confidence`（信心度缺失或低於 `minConfidence`，預設 0.5）與 `duplicate`（幀列範圍與另一筆重疊，附 `overlapWith`）。依原因數多寡、再依開始時間新到舊排序，`limit`（預設 20，最多 200）限制回傳筆數；`total` 是符合條件的事件總數。無事件或事件表不存在時回空結果與 `no_events`／`no_events_table`；全部事件都已標記時回報 `all_labeled`。
 
 `export_events` 把符合 `from`／`to`、`minPga`、`category`、`source` 篩選條件的已存事件目錄（僅 metadata，不含波形）批次匯出成單一 CSV 或 JSONL 檔，`limit` 預設 500、最多 500 列，`order` 預設 `desc`。未指定 `path` 時寫到系統暫存目錄的 `es-net-events-<毫秒時間戳>.<format>`，開檔用獨佔模式（`wx`），既有檔案不會被覆蓋。無符合事件時不留檔，回報 `empty: true`、`path: null`。CSV 欄位包括 `eventId`、`start`、`end`、`durationMs`、`maxPga`、`triggeredFrames`、`category`、`confidence`、`source`、`notes`、`detector`；含逗號、引號或換行的欄位會以 CSV 引號規則跳脫。JSONL 每列為同一組欄位的 JSON 物件。
+
+**門檻整備與事件標註**
+
+`get_threshold_sweep` 一次評估多個門檻：對每個 `thresholds`（預設 `[2, 4, 8, 16]`，上限 12 個）套用 `cooldownMs`（預設 30000）與 `utcOffsetMinutes`（預設 480），回傳各門檻的觸發幀數、警報數、被抑制次數、警報率與警報間隔。成本與 `thresholds` 個數成正比，掃描量大時應縮短區間或減少門檻數；`truncated_scan` 表示觸發幀已達掃描上限，結果只計前 20000 個觸發幀。
+
+`get_threshold_drift` 把區間切成 `windows` 個等長視窗（預設 12），逐視窗以 `quantile`（預設 0.99）與 `margin`（預設 2）計算建議門檻，回傳每視窗的 `recommended` 與來源、首末有效值、`changePct`（首末建議門檻的百分比變化）與 `changePerDay`。`changePct` 超過 50% 會標 `unstable_threshold`，屬背景明顯變化而非門檻本身的建議；空視窗回 `recommended: null` 並標 `windows_without_data`（全部空為 `no_frames`）。
+
+`update_events` 批次更新已存事件的 `category`、`confidence`（0–1）、`source`、`notes`；`clear` 列出的欄位會設為 `null`，且優先於同名的設定值。只改標記，不動幀、偵測設定與事件起訖。找不到的 `eventIds` 會列入 `missing`，不影響其他 id 的寫入；空 `eventIds`、非法 `clear` 欄位或沒有任何要設／要清的內容會直接拒絕。
 
 ## 常駐 daemon 與 attach 模式
 
